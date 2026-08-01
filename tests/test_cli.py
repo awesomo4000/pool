@@ -1,6 +1,8 @@
 import json
 import shlex
 import sqlite3
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -179,6 +181,26 @@ def test_complete_lease_release_status_history_workflow(runner: CliRunner, tmp_p
         "lease_renewed",
         "lease_released",
     ]
+
+
+def test_eval_lease_can_be_renewed_from_the_same_shell(runner: CliRunner, tmp_path: Path) -> None:
+    _, database = initialize(runner, tmp_path)
+    python = shlex.quote(sys.executable)
+    db = shlex.quote(str(database))
+    script = (
+        f'eval "$({python} -m pool_cli lease vm --db {db})"; '
+        f'{python} -m pool_cli renew "$LEASE_ID" --db {db}'
+    )
+
+    result = subprocess.run(
+        ["sh", "-eu", "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "Renewed" in result.stdout
 
 
 def test_json_lease_retains_unsafe_metadata(runner: CliRunner, tmp_path: Path) -> None:

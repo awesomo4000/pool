@@ -12,14 +12,17 @@ from pool_cli.models import Holder, Liveness
 
 
 def capture_holder() -> Holder:
-    """Describe the long-lived process that invoked this short-lived CLI."""
-    pid = os.getppid()
-    parent_pid: int | None = None
+    """Describe the stable Unix session that invoked this short-lived CLI."""
+    requester_pid = os.getppid()
+    try:
+        pid = os.getsid(requester_pid)
+    except OSError:
+        pid = requester_pid
+    parent_pid: int | None = requester_pid
     process_start: float | None = None
     command_line: str | None = None
     try:
         process = psutil.Process(pid)
-        parent_pid = process.ppid()
         process_start = process.create_time()
         command_line = " ".join(process.cmdline()) or None
     except (psutil.Error, OSError):
