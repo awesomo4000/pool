@@ -1,4 +1,5 @@
 import json
+import os
 import shlex
 import sqlite3
 import subprocess
@@ -222,6 +223,29 @@ def test_reap_reclaims_lease_after_invoking_script_exits(runner: CliRunner, tmp_
     reaped = runner.invoke(main, ["reap", "--db", str(database), "--json"])
     assert reaped.exit_code == 0, reaped.output
     assert json.loads(reaped.output)[0]["lease_state"] == "reclaimed"
+
+
+def test_reap_does_not_collapse_distinct_nested_shells(runner: CliRunner, tmp_path: Path) -> None:
+    _, database = initialize(runner, tmp_path)
+    inner_script = (
+        f"{shlex.quote(sys.executable)} -m pool_cli lease vm "
+        f"--db {shlex.quote(str(database))} --json >/dev/null; :"
+    )
+    outer = subprocess.Popen(
+        ["sh", "-c", 'sh -eu -c "$INNER_SCRIPT"; echo ready; sleep 10'],
+        env={**os.environ, "INNER_SCRIPT": inner_script},
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert outer.stdout is not None
+        assert outer.stdout.readline().strip() == "ready"
+        reaped = runner.invoke(main, ["reap", "--db", str(database), "--json"])
+        assert reaped.exit_code == 0, reaped.output
+        assert json.loads(reaped.output)[0]["lease_state"] == "reclaimed"
+    finally:
+        outer.terminate()
+        outer.wait(timeout=5)
 
 
 def test_json_lease_retains_unsafe_metadata(runner: CliRunner, tmp_path: Path) -> None:

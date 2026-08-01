@@ -63,8 +63,16 @@ def caller_owns(stored: Holder, caller: Holder, holder_uuid_env: str | None) -> 
 def _stable_requester(process: psutil.Process) -> psutil.Process:
     """Collapse command-substitution shell children into their owning shell."""
     while process.name() in _SHELL_NAMES:
-        parent = process.parent()
-        if parent is None or parent.name() != process.name():
+        try:
+            parent = process.parent()
+            same_invocation = (
+                parent is not None
+                and parent.name() == process.name()
+                and parent.cmdline() == process.cmdline()
+            )
+        except (psutil.Error, OSError):
+            break
+        if not same_invocation:
             break
         process = parent
     return process
