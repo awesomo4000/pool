@@ -1,0 +1,281 @@
+import json
+import shlex
+import sqlite3
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+
+from pool_cli.cli import main
+
+
+@pytest.fixture
+def runner() -> CliRunner:
+    return CliRunner()
+
+
+def write_config(tmp_path: Path, *, check_exit: int = 0) -> Path:
+    check = tmp_path / "check.sh"
+    check.write_text(f"#!/bin/sh\necho checked-$RESOURCE_ID\nexit {check_exit}\n")
+    check.chmod(0o755)
+    recycle = tmp_path / "recycle.sh"
+    recycle.write_text("#!/bin/sh\necho recycled-$RESOURCE_ID\nexit 0\n")
+    recycle.chmod(0o755)
+    config = tmp_path / "pool.yaml"
+    config.write_text(
+        f"""
+classes:
+  vm:
+    default_ttl: 10m
+    hooks:
+      check: {check}
+      recycle: {recycle}
+resources:
+  - id: vm-01
+    class: vm
+    metadata:
+      host: 127.0.0.1
+      label: value with spaces
+      unsafe-key: json-only
+"""
+    )
+    return config
+
+
+def assignment(output: str, key: str) -> str:
+    raw = dict(line.split("=", 1) for line in output.splitlines())[key]
+    return shlex.split(raw)[0]
+
+
+def initialize(runner: CliRunner, tmp_path: Path, *, check_exit: int = 0) -> tuple[Path, Path]:
+    config = write_config(tmp_path, check_exit=check_exit)
+    database = tmp_path / "pool.sqlite"
+    result = runner.invoke(main, ["init", "--config", str(config), "--db", str(database), "--json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["resources"] == 1
+    return config, database
+
+
+def test_help_lists_complete_command_set(runner: CliRunner) -> None:
+    result = runner.invoke(main, ["--help"])
+    assert result.exit_code == 0
+    for command in (
+        "init",
+        "status",
+        "lease",
+        "renew",
+        "release",
+        "reap",
+        "check",
+        "recycle",
+        "mark",
+        "history",
+    ):
+        assert command in result.output
+
+
+def test_db_option_overrides_environment(runner: CliRunner, tmp_path: Path) -> None:
+    explicit = tmp_path / "explicit.sqlite"
+    environment = tmp_path / "environment.sqlite"
+    result = runner.invoke(
+        main,
+        [
+            "init",
+            "--config",
+            str(write_config(tmp_path)),
+            "--db",
+            str(explicit),
+        ],
+        env={"POOL_DB": str(environment)},
+    )
+    assert result.exit_code == 0, result.output
+    assert explicit.exists()
+    assert not environment.exists()
+
+
+def test_environment_database_and_project_default(runner: CliRunner, tmp_path: Path) -> None:
+    config = write_config(tmp_path)
+    environment = tmp_path / "environment.sqlite"
+    result = runner.invoke(
+        main,
+        ["init", "--config", str(config)],
+        env={"POOL_DB": str(environment)},
+    )
+    assert result.exit_code == 0, result.output
+    assert environment.exists()
+
+    with runner.isolated_filesystem():
+        local_config = Path("pool.yaml")
+        local_config.write_text(config.read_text())
+        result = runner.invoke(main, ["init", "--config", str(local_config)])
+        assert result.exit_code == 0, result.output
+        assert Path(".pool/pool.sqlite").exists()
+
+
+def test_empty_human_status_still_prints_header(runner: CliRunner, tmp_path: Path) -> None:
+    _, database = initialize(runner, tmp_path)
+    result = runner.invoke(main, ["status", "--class", "missing", "--db", str(database)])
+    assert result.exit_code == 0, result.output
+    assert result.output.startswith("RESOURCE")
+
+
+def test_complete_lease_release_status_history_workflow(runner: CliRunner, tmp_path: Path) -> None:
+    _, database = initialize(runner, tmp_path)
+
+    status = runner.invoke(main, ["status", "--db", str(database)])
+    assert status.exit_code == 0
+    assert "RESOURCE" in status.output
+    assert "vm-01" in status.output
+
+    leased = runner.invoke(
+        main,
+        [
+            "lease",
+            "vm",
+            "--purpose",
+            "integration test",
+            "--ttl",
+            "2m",
+            "--db",
+            str(database),
+        ],
+    )
+    assert leased.exit_code == 0, leased.output
+    lease_id = assignment(leased.output, "LEASE_ID")
+    assert assignment(leased.output, "LABEL") == "value with spaces"
+    assert "UNSAFE-KEY" not in leased.output
+
+    renewed = runner.invoke(
+        main,
+        ["renew", lease_id, "--ttl", "3m", "--db", str(database), "--json"],
+    )
+    assert renewed.exit_code == 0, renewed.output
+    assert json.loads(renewed.output)["ttl_seconds"] == 180
+
+    released = runner.invoke(
+        main,
+        [
+            "release",
+            lease_id,
+            "--result",
+            "crashed",
+            "--artifact",
+            "/tmp/test-artifact",
+            "--note",
+            "test note",
+            "--db",
+            str(database),
+            "--json",
+        ],
+    )
+    assert released.exit_code == 0, released.output
+    assert json.loads(released.output)["resource_state"] == "dirty"
+
+    history = runner.invoke(main, ["history", "vm-01", "--db", str(database), "--json"])
+    events = json.loads(history.output)
+    assert history.exit_code == 0
+    assert [event["event_type"] for event in events][-3:] == [
+        "lease_acquired",
+        "lease_renewed",
+        "lease_released",
+    ]
+
+
+def test_json_lease_retains_unsafe_metadata(runner: CliRunner, tmp_path: Path) -> None:
+    _, database = initialize(runner, tmp_path)
+    result = runner.invoke(main, ["lease", "vm", "--db", str(database), "--json"])
+    assert result.exit_code == 0
+    assert json.loads(result.output)["metadata"]["unsafe-key"] == "json-only"
+
+
+def test_mark_check_and_recycle_commands(runner: CliRunner, tmp_path: Path) -> None:
+    _, database = initialize(runner, tmp_path)
+    marked = runner.invoke(
+        main,
+        [
+            "mark",
+            "vm-01",
+            "dirty",
+            "--force",
+            "--note",
+            "prepare test",
+            "--db",
+            str(database),
+            "--json",
+        ],
+    )
+    assert marked.exit_code == 0, marked.output
+
+    checked = runner.invoke(main, ["check", "vm-01", "--db", str(database), "--json"])
+    assert checked.exit_code == 0, checked.output
+    assert json.loads(checked.output)[0]["resource_state"] == "ready"
+
+    runner.invoke(main, ["mark", "vm-01", "dirty", "--force", "--db", str(database)])
+    recycled = runner.invoke(main, ["recycle", "vm-01", "--db", str(database), "--json"])
+    assert recycled.exit_code == 0, recycled.output
+    assert json.loads(recycled.output)[0]["resource_state"] == "ready"
+
+
+def test_reap_expires_stale_lease(runner: CliRunner, tmp_path: Path) -> None:
+    _, database = initialize(runner, tmp_path)
+    leased = runner.invoke(main, ["lease", "vm", "--db", str(database)])
+    lease_id = assignment(leased.output, "LEASE_ID")
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "UPDATE leases SET expires_at = '2000-01-01T00:00:00Z' WHERE id = ?",
+            (lease_id,),
+        )
+
+    reaped = runner.invoke(main, ["reap", "--db", str(database), "--json"])
+    assert reaped.exit_code == 0, reaped.output
+    assert json.loads(reaped.output)[0]["lease_state"] == "expired"
+
+
+def test_specified_exit_codes(runner: CliRunner, tmp_path: Path) -> None:
+    _, database = initialize(runner, tmp_path)
+    missing = runner.invoke(main, ["renew", "missing", "--db", str(database)])
+    assert missing.exit_code == 4
+
+    leased = runner.invoke(main, ["lease", "vm", "--db", str(database)])
+    lease_id = assignment(leased.output, "LEASE_ID")
+    unavailable = runner.invoke(main, ["lease", "vm", "--db", str(database)])
+    assert unavailable.exit_code == 3
+
+    not_owned = runner.invoke(
+        main,
+        ["renew", lease_id, "--db", str(database)],
+        env={"POOL_HOLDER_UUID": "wrong"},
+    )
+    assert not_owned.exit_code == 5
+
+    released = runner.invoke(
+        main,
+        ["release", lease_id, "--result", "dirty", "--force", "--db", str(database)],
+    )
+    assert released.exit_code == 0
+    conflict = runner.invoke(main, ["renew", lease_id, "--force", "--db", str(database)])
+    assert conflict.exit_code == 7
+
+
+def test_hook_failure_uses_exit_code_six(runner: CliRunner, tmp_path: Path) -> None:
+    _, database = initialize(runner, tmp_path, check_exit=10)
+    result = runner.invoke(main, ["check", "vm-01", "--db", str(database)])
+    assert result.exit_code == 6
+    assert "exit code 10" in result.output
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["lease", "vm", "--ttl", "bad"],
+        ["check", "vm-01", "--all"],
+        ["recycle", "vm-01", "--class", "vm"],
+        ["history", "vm-01", "--lease", "lease-1"],
+    ],
+)
+def test_invalid_arguments_use_exit_code_two(
+    runner: CliRunner, tmp_path: Path, arguments: list[str]
+) -> None:
+    _, database = initialize(runner, tmp_path)
+    result = runner.invoke(main, [*arguments, "--db", str(database)])
+    assert result.exit_code == 2
