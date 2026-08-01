@@ -203,6 +203,169 @@ class Database:
             rows = connection.execute(query, parameters).fetchall()
         return [self._event_row(row) for row in rows]
 
+    def get_class(self, connection: sqlite3.Connection, class_name: str) -> dict[str, Any] | None:
+        row = connection.execute(
+            """
+            SELECT name, default_ttl_seconds, stale_policy,
+                   direct_ready_on_clean_release
+            FROM classes WHERE name = ?
+            """,
+            (class_name,),
+        ).fetchone()
+        if row is None:
+            return None
+        hooks = connection.execute(
+            "SELECT phase, executable FROM class_hooks WHERE class_name = ?",
+            (class_name,),
+        ).fetchall()
+        return {
+            "name": row["name"],
+            "default_ttl_seconds": row["default_ttl_seconds"],
+            "stale_policy": row["stale_policy"],
+            "direct_ready_on_clean_release": bool(row["direct_ready_on_clean_release"]),
+            "hooks": {item["phase"]: item["executable"] for item in hooks},
+        }
+
+    def get_resource(
+        self, connection: sqlite3.Connection, resource_id: str
+    ) -> dict[str, Any] | None:
+        row = connection.execute(
+            """
+            SELECT id, class_name, state, health, updated_at
+            FROM resources WHERE id = ?
+            """,
+            (resource_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        result = dict(row)
+        result["metadata"] = self._metadata(connection, resource_id)
+        result["class"] = self.get_class(connection, row["class_name"])
+        return result
+
+    def select_ready_resource(
+        self, connection: sqlite3.Connection, class_name: str
+    ) -> dict[str, Any] | None:
+        row = connection.execute(
+            """
+            SELECT id FROM resources
+            WHERE class_name = ? AND state = 'ready'
+            ORDER BY id LIMIT 1
+            """,
+            (class_name,),
+        ).fetchone()
+        return self.get_resource(connection, row["id"]) if row is not None else None
+
+    def insert_lease(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        lease_id: str,
+        resource_id: str,
+        holder: dict[str, object],
+        acquired_at: str,
+        expires_at: str,
+        ttl_seconds: int,
+        purpose: str | None,
+        command: str | None = None,
+    ) -> None:
+        connection.execute(
+            """
+            INSERT INTO leases (
+                id, resource_id, holder_json, acquired_at, expires_at,
+                ttl_seconds, purpose, command, state, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)
+            """,
+            (
+                lease_id,
+                resource_id,
+                _json_or_none(holder),
+                acquired_at,
+                expires_at,
+                ttl_seconds,
+                purpose,
+                command,
+                acquired_at,
+            ),
+        )
+
+    def get_lease(self, connection: sqlite3.Connection, lease_id: str) -> dict[str, Any] | None:
+        row = connection.execute(
+            """
+            SELECT l.*, r.class_name, r.state AS resource_state,
+                   c.default_ttl_seconds, c.direct_ready_on_clean_release
+            FROM leases AS l
+            JOIN resources AS r ON r.id = l.resource_id
+            JOIN classes AS c ON c.name = r.class_name
+            WHERE l.id = ?
+            """,
+            (lease_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        result = dict(row)
+        result["holder"] = json.loads(result.pop("holder_json"))
+        result["metadata"] = self._metadata(connection, row["resource_id"])
+        result["direct_ready_on_clean_release"] = bool(result["direct_ready_on_clean_release"])
+        return result
+
+    def update_resource(
+        self,
+        connection: sqlite3.Connection,
+        resource_id: str,
+        *,
+        state: str,
+        updated_at: str,
+        health: str | None = None,
+        expected_state: str | None = None,
+    ) -> bool:
+        assignments = "state = ?, updated_at = ?"
+        parameters: list[object] = [state, updated_at]
+        if health is not None:
+            assignments += ", health = ?"
+            parameters.append(health)
+        query = f"UPDATE resources SET {assignments} WHERE id = ?"
+        parameters.append(resource_id)
+        if expected_state is not None:
+            query += " AND state = ?"
+            parameters.append(expected_state)
+        cursor = connection.execute(query, parameters)
+        return cursor.rowcount == 1
+
+    def update_lease(
+        self,
+        connection: sqlite3.Connection,
+        lease_id: str,
+        *,
+        updated_at: str,
+        expires_at: str | None = None,
+        ttl_seconds: int | None = None,
+        state: str | None = None,
+        result: str | None = None,
+        artifact: str | None = None,
+        note: str | None = None,
+        expected_state: str | None = None,
+    ) -> bool:
+        values: dict[str, object] = {"updated_at": updated_at}
+        optional = {
+            "expires_at": expires_at,
+            "ttl_seconds": ttl_seconds,
+            "state": state,
+            "result": result,
+            "artifact": artifact,
+            "note": note,
+        }
+        values.update({key: value for key, value in optional.items() if value is not None})
+        assignments = ", ".join(f"{key} = ?" for key in values)
+        parameters = list(values.values())
+        query = f"UPDATE leases SET {assignments} WHERE id = ?"
+        parameters.append(lease_id)
+        if expected_state is not None:
+            query += " AND state = ?"
+            parameters.append(expected_state)
+        cursor = connection.execute(query, parameters)
+        return cursor.rowcount == 1
+
     def add_event(
         self,
         connection: sqlite3.Connection,
@@ -241,6 +404,14 @@ class Database:
             ),
         )
         return identifier
+
+    @staticmethod
+    def _metadata(connection: sqlite3.Connection, resource_id: str) -> dict[str, Any]:
+        rows = connection.execute(
+            "SELECT key, value_json FROM resource_metadata WHERE resource_id = ? ORDER BY key",
+            (resource_id,),
+        ).fetchall()
+        return {row["key"]: json.loads(row["value_json"]) for row in rows}
 
     @staticmethod
     def _status_row(connection: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:

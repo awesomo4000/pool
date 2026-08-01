@@ -1,0 +1,41 @@
+"""Machine-safe and human-readable output helpers."""
+
+import json
+import re
+import shlex
+from typing import Any
+
+_SAFE_VARIABLE = re.compile(r"^[A-Z_][A-Z0-9_]*$")
+_REQUIRED_LEASE_FIELDS = (
+    ("LEASE_ID", "lease_id"),
+    ("RESOURCE_ID", "resource_id"),
+    ("RESOURCE_CLASS", "resource_class"),
+    ("EXPIRES_AT", "expires_at"),
+    ("HOLDER_UUID", "holder_uuid"),
+    ("POOL_DB", "pool_db"),
+)
+
+
+def render_lease_shell(lease: dict[str, Any]) -> str:
+    """Render a lease as assignments safe for eval by a POSIX shell."""
+    assignments = [(name, _shell_value(lease[key])) for name, key in _REQUIRED_LEASE_FIELDS]
+    reserved = {name for name, _ in assignments}
+    metadata = lease.get("metadata", {})
+    for key in sorted(metadata):
+        variable = key.upper()
+        if _SAFE_VARIABLE.fullmatch(variable) is None or variable in reserved:
+            continue
+        assignments.append((variable, _shell_value(metadata[key])))
+    return "\n".join(f"{key}={shlex.quote(value)}" for key, value in assignments) + "\n"
+
+
+def render_json(value: object) -> str:
+    return json.dumps(value, indent=2, sort_keys=True) + "\n"
+
+
+def _shell_value(value: object) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
