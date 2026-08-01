@@ -203,6 +203,17 @@ class Database:
             rows = connection.execute(query, parameters).fetchall()
         return [self._event_row(row) for row in rows]
 
+    def active_leases(self) -> list[dict[str, Any]]:
+        with self.connect() as connection:
+            identifiers = connection.execute(
+                "SELECT id FROM leases WHERE state = 'active' ORDER BY acquired_at, id"
+            ).fetchall()
+            return [
+                lease
+                for row in identifiers
+                if (lease := self.get_lease(connection, row["id"])) is not None
+            ]
+
     def get_class(self, connection: sqlite3.Connection, class_name: str) -> dict[str, Any] | None:
         row = connection.execute(
             """

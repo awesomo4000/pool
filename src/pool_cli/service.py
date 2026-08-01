@@ -18,6 +18,7 @@ from pool_cli.identity import caller_owns, capture_holder, holder_liveness
 from pool_cli.models import Holder, Liveness
 
 _RELEASE_RESULTS = frozenset({"clean", "dirty", "crashed", "failed", "dead"})
+_ADMIN_STATES = frozenset({"ready", "dirty", "dead", "disabled"})
 
 
 class PoolService:
@@ -172,6 +173,128 @@ class PoolService:
             "result": result,
         }
 
+    def reap(self) -> list[dict[str, Any]]:
+        return self._reap_candidates(self.database.active_leases())
+
+    def _reap_candidates(self, candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        now = self._now()
+        timestamp = self._timestamp(now)
+        results: list[dict[str, Any]] = []
+        for candidate in candidates:
+            expires_at = self._parse_timestamp(candidate["expires_at"])
+            if now > expires_at:
+                lease_state = "expired"
+                event_type = "lease_expired"
+            else:
+                holder = Holder.from_dict(candidate["holder"])
+                if self._liveness(holder) != "dead":
+                    continue
+                lease_state = "reclaimed"
+                event_type = "lease_reclaimed"
+
+            with self.database.write() as connection:
+                current = self.database.get_lease(connection, candidate["id"])
+                if (
+                    current is None
+                    or current["state"] != "active"
+                    or current["updated_at"] != candidate["updated_at"]
+                ):
+                    continue
+                if lease_state == "expired" and now <= self._parse_timestamp(current["expires_at"]):
+                    continue
+                if not self.database.update_lease(
+                    connection,
+                    current["id"],
+                    updated_at=timestamp,
+                    state=lease_state,
+                    result=lease_state,
+                    expected_state="active",
+                ):
+                    continue
+                if not self.database.update_resource(
+                    connection,
+                    current["resource_id"],
+                    state="dirty",
+                    updated_at=timestamp,
+                    expected_state="leased",
+                ):
+                    raise StateConflict(f"resource changed concurrently: {current['resource_id']}")
+                self.database.add_event(
+                    connection,
+                    event_type=event_type,
+                    resource_id=current["resource_id"],
+                    lease_id=current["id"],
+                    holder=current["holder"],
+                    result=lease_state,
+                    details={"resource_state": "dirty"},
+                    occurred_at=timestamp,
+                )
+            results.append(
+                {
+                    "lease_id": candidate["id"],
+                    "resource_id": candidate["resource_id"],
+                    "lease_state": lease_state,
+                    "resource_state": "dirty",
+                }
+            )
+        return results
+
+    def mark(
+        self,
+        resource_id: str,
+        state: str,
+        *,
+        note: str | None,
+        force: bool,
+    ) -> dict[str, Any]:
+        if not force:
+            raise StateConflict("mark requires --force")
+        if state not in _ADMIN_STATES:
+            raise StateConflict(f"cannot mark a resource {state}")
+        timestamp = self._timestamp()
+        caller = self._holder_factory()
+        with self.database.write() as connection:
+            resource = self.database.get_resource(connection, resource_id)
+            if resource is None:
+                raise NotFound(f"resource not found: {resource_id}")
+            if resource["state"] == "leased":
+                raise StateConflict(f"resource has an active lease: {resource_id}")
+            previous = resource["state"]
+            health = "red" if state == "dead" else None
+            self.database.update_resource(
+                connection,
+                resource_id,
+                state=state,
+                health=health,
+                updated_at=timestamp,
+                expected_state=previous,
+            )
+            self.database.add_event(
+                connection,
+                event_type="resource_marked",
+                resource_id=resource_id,
+                holder=caller.as_dict(),
+                result=state,
+                note=note,
+                details={"previous_state": previous},
+                occurred_at=timestamp,
+            )
+            self.database.add_event(
+                connection,
+                event_type="forced_action",
+                resource_id=resource_id,
+                holder=caller.as_dict(),
+                result="mark",
+                note=note,
+                details={"previous_state": previous, "resource_state": state},
+                occurred_at=timestamp,
+            )
+        return {
+            "resource_id": resource_id,
+            "previous_state": previous,
+            "resource_state": state,
+        }
+
     def _lease_once(
         self, class_name: str, ttl_seconds: int | None, purpose: str | None
     ) -> dict[str, Any]:
@@ -267,6 +390,10 @@ class PoolService:
             result=action,
             occurred_at=timestamp,
         )
+
+    @staticmethod
+    def _parse_timestamp(value: str) -> datetime:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
     def _timestamp(self, value: datetime | None = None) -> str:
         current = value or self._now()
