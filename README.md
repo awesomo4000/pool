@@ -1,0 +1,297 @@
+# POOL(1)
+
+## NAME
+
+**pool** — lease named local resources from a shared inventory
+
+## SYNOPSIS
+
+```text
+pool init --config FILE [--db FILE]
+pool status [--class CLASS] [--json]
+pool lease CLASS [--ttl DURATION] [--purpose TEXT] [--wait] [--timeout DURATION]
+pool renew LEASE_ID [--ttl DURATION] [--force]
+pool release LEASE_ID --result RESULT [--artifact FILE] [--note TEXT] [--force]
+pool reap
+pool check RESOURCE_ID | --class CLASS | --all
+pool recycle RESOURCE_ID | --class CLASS --dirty
+pool mark RESOURCE_ID STATE --force [--note TEXT]
+pool history [RESOURCE_ID | --lease LEASE_ID] [--json]
+```
+
+Every command that reads or changes pool state accepts `--db FILE`. Commands that report data accept `--json`.
+
+## DESCRIPTION
+
+**pool** manages leases for finite resources such as test VMs, lab hosts, serial rigs, hardware devices, database schemas, or network tunnels. A client leases a specific resource, renews the lease while it is in use, and releases it when finished. Expired leases and dead local holders can be reclaimed with `pool reap`.
+
+State is kept in a local SQLite database. No daemon is required. Resource-specific work belongs in executable `check` and `recycle` hooks; **pool** only manages inventory, leases, holder identity, state transitions, and history.
+
+Only resources in the `ready` state may be leased. Resources normally become `dirty` after use and must pass a check before returning to `ready`.
+
+## INSTALLATION
+
+Install from a checkout:
+
+```sh
+uv tool install .
+```
+
+Install from GitHub:
+
+```sh
+uv tool install git+https://github.com/awesomo4000/pool.git
+```
+
+Run from a development checkout without installing:
+
+```sh
+uv sync
+uv run pool --help
+```
+
+Python 3.11 or newer is required.
+
+## CONFIGURATION
+
+The inventory is a YAML file. Classes define lease policy and hooks; resources provide stable IDs and arbitrary scalar metadata.
+
+```yaml
+classes:
+  test-vm:
+    default_ttl: 15m
+    stale_policy: dirty
+    direct_ready_on_clean_release: false
+    hooks:
+      check: ./pool-hooks/check.sh
+      recycle: ./pool-hooks/recycle.sh
+
+resources:
+  - id: test-vm-01
+    class: test-vm
+    metadata:
+      host: 127.0.0.1
+      ssh_port: 2222
+
+  - id: test-vm-02
+    class: test-vm
+    metadata:
+      host: 127.0.0.1
+      ssh_port: 2223
+```
+
+Hook paths containing `/` are resolved relative to the configuration file. Bare executable names are found through `PATH`.
+
+Initialize the database once:
+
+```sh
+pool init --config pool.yaml --db .pool/pool.sqlite
+```
+
+The database path is selected in this order:
+
+1. `--db FILE`
+2. `POOL_DB`
+3. `.pool/pool.sqlite`
+
+A convenient project setup is:
+
+```sh
+export POOL_DB="$PWD/.pool/pool.sqlite"
+pool init --config pool.yaml
+```
+
+## BASIC USE
+
+Inspect the pool:
+
+```sh
+pool status
+```
+
+Lease a resource and load its metadata into the current shell:
+
+```sh
+eval "$(pool lease test-vm --purpose 'issue 1234 reproduction' --ttl 15m)"
+```
+
+The output includes `LEASE_ID`, `RESOURCE_ID`, `RESOURCE_CLASS`, `EXPIRES_AT`, `HOLDER_UUID`, `POOL_DB`, and shell-safe resource metadata. For the configuration above, `ssh_port` becomes `SSH_PORT`.
+
+Use the resource:
+
+```sh
+ssh -p "$SSH_PORT" "$HOST"
+```
+
+Renew the lease if the work continues:
+
+```sh
+pool renew "$LEASE_ID" --ttl 15m
+```
+
+Release it when finished:
+
+```sh
+pool release "$LEASE_ID" --result clean
+```
+
+A conservative release leaves the resource `dirty`. Recycle dirty resources and run their checks:
+
+```sh
+pool recycle --class test-vm --dirty
+```
+
+The usual lifecycle is:
+
+```text
+ready -> leased -> dirty -> recycling -> checking -> ready
+```
+
+## COMMANDS
+
+### `pool init`
+
+Create a new SQLite database and import an inventory. An initialized database is not silently merged or replaced.
+
+### `pool status`
+
+Show resources, states, health, and active leases. Use `--class CLASS` to filter the table.
+
+### `pool lease`
+
+Atomically select one ready resource from a class. Without `--wait`, the command exits with status 3 when none is available. With `--wait`, it waits until a resource is ready or `--timeout` expires.
+
+Durations are positive integers followed by `s`, `m`, `h`, or `d`, such as `30s`, `15m`, `2h`, or `1d`.
+
+`--purpose TEXT` records what the holder intends to do with the resource.
+
+### `pool renew`
+
+Extend an active lease from the current time. The caller must match the original holder unless `--force` is used.
+
+### `pool release`
+
+Release a lease with one of these results:
+
+| Result | Resource state |
+|---|---|
+| `clean` | `dirty`, unless the class permits direct return to `ready` |
+| `dirty` | `dirty` |
+| `crashed` | `dirty` |
+| `failed` | `dirty` |
+| `dead` | `dead` |
+
+Use `--note` for a completion note and `--artifact` to record a related file path. Forced releases are written to history.
+
+### `pool reap`
+
+Expire leases past their TTL and reclaim leases whose local holder is proven dead. Reclaimed resources become `dirty`. This command is suitable for periodic execution from cron or another scheduler.
+
+### `pool check`
+
+Run a class's check hook for one resource, one class, or all eligible resources. A successful check makes the resource `ready`.
+
+### `pool recycle`
+
+Run the recycle hook for a dirty resource, then run its check hook. A resource is returned to `ready` only after a successful check.
+
+### `pool mark`
+
+Force a resource to `ready`, `dirty`, `dead`, or `disabled`. The required `--force` flag makes the administrative override explicit and records it in history.
+
+### `pool history`
+
+Show the append-only event history. Filter it by resource or lease, or export the complete history as JSON:
+
+```sh
+pool history --json > "pool-history-$(date -u +%Y%m%dT%H%M%SZ).json"
+```
+
+## HOOKS
+
+Hooks are executed directly, not through a shell:
+
+```text
+CHECK_HOOK --phase check
+RECYCLE_HOOK --phase recycle
+```
+
+At minimum, hooks receive:
+
+```text
+POOL_DB
+POOL_EVENT_ID
+RESOURCE_ID
+RESOURCE_CLASS
+RESOURCE_STATE
+```
+
+Shell-safe metadata keys are also exported in uppercase. Hook stdout, stderr, and exit status are stored in the event history.
+
+Hook exit status has these meanings:
+
+| Status | Meaning |
+|---:|---|
+| 0 | Success |
+| 10 | Not ready yet; may succeed after retry |
+| 20 | Dead or unrecoverable |
+| other nonzero | Hook failure |
+
+A minimal check hook looks like this:
+
+```sh
+#!/bin/sh
+set -eu
+
+nc -z "$HOST" "$SSH_PORT" || exit 10
+exit 0
+```
+
+Make hook files executable before running `pool check` or `pool recycle`:
+
+```sh
+chmod +x pool-hooks/check.sh pool-hooks/recycle.sh
+```
+
+## HOLDER IDENTITY
+
+Each lease records a generated holder UUID plus the local user, host, process identity, process start time, terminal, working directory, and command line when available. This supports ownership checks and conservative dead-holder detection without trusting a PID alone.
+
+The generated UUID is returned as `HOLDER_UUID`. A separate process may present it explicitly as a bearer token:
+
+```sh
+POOL_HOLDER_UUID="$HOLDER_UUID" pool renew "$LEASE_ID"
+```
+
+## HISTORY
+
+The SQLite database separates current resource state, lease records, and audit events:
+
+```text
+resources  current resource state
+leases     active and completed lease records
+events     timestamped append-only history
+```
+
+Events include acquisitions, renewals, releases, expiration, reclamation, checks, recycling, forced actions, notes, artifacts, holder data, and hook output. `pool history --json` exports them in database order with UTC timestamps.
+
+## EXIT STATUS
+
+| Status | Meaning |
+|---:|---|
+| 0 | Success |
+| 1 | General, configuration, or database failure |
+| 2 | Invalid command arguments |
+| 3 | No resource available |
+| 4 | Lease or resource not found |
+| 5 | Lease not owned by the caller |
+| 6 | Check or recycle hook failure |
+| 7 | State or concurrent-modification conflict |
+
+## FILES
+
+`pool.yaml`
+: Resource classes, hook configuration, and inventory.
+
+`.pool/pool.sqlite`
+: Default SQLite state and history database.
