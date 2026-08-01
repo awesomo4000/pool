@@ -13,6 +13,10 @@ from pool_cli.errors import StateConflict
 from pool_cli.models import PoolConfig
 
 _SCHEMA = """
+CREATE TABLE IF NOT EXISTS pool_metadata (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS classes (
     name TEXT PRIMARY KEY,
     default_ttl_seconds INTEGER NOT NULL CHECK (default_ttl_seconds > 0),
@@ -54,7 +58,8 @@ CREATE TABLE IF NOT EXISTS leases (
     result TEXT,
     artifact TEXT,
     note TEXT,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 0
 );
 CREATE UNIQUE INDEX IF NOT EXISTS leases_one_active_resource
     ON leases(resource_id) WHERE state = 'active';
@@ -115,9 +120,17 @@ class Database:
             connection.close()
 
         with self.write() as connection:
-            count = connection.execute("SELECT COUNT(*) FROM resources").fetchone()[0]
-            if count:
+            initialized = connection.execute(
+                """
+                SELECT EXISTS(SELECT 1 FROM pool_metadata WHERE key = 'initialized')
+                     + EXISTS(SELECT 1 FROM classes)
+                     + EXISTS(SELECT 1 FROM resources)
+                     + EXISTS(SELECT 1 FROM events)
+                """
+            ).fetchone()[0]
+            if initialized:
                 raise StateConflict(f"pool database already initialized: {self.path}")
+            connection.execute("INSERT INTO pool_metadata (key, value) VALUES ('initialized', '1')")
             for class_config in config.classes.values():
                 connection.execute(
                     """
@@ -398,7 +411,7 @@ class Database:
             "note": note,
         }
         values.update({key: value for key, value in optional.items() if value is not None})
-        assignments = ", ".join(f"{key} = ?" for key in values)
+        assignments = "revision = revision + 1, " + ", ".join(f"{key} = ?" for key in values)
         parameters = list(values.values())
         query = f"UPDATE leases SET {assignments} WHERE id = ?"
         parameters.append(lease_id)

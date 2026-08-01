@@ -199,7 +199,7 @@ class PoolService:
                 if (
                     current is None
                     or current["state"] != "active"
-                    or current["updated_at"] != candidate["updated_at"]
+                    or current["revision"] != candidate["revision"]
                 ):
                     continue
                 if lease_state == "expired" and now <= self._parse_timestamp(current["expires_at"]):
@@ -310,9 +310,11 @@ class PoolService:
             all_resources=all_resources,
             states={"ready", "dirty", "dead"},
         )
-        return [
-            self._check_one(resource, allowed_states={resource["state"]}) for resource in resources
-        ]
+        return self._run_hook_batch(
+            resources,
+            lambda resource: self._check_one(resource, allowed_states={resource["state"]}),
+            "check",
+        )
 
     def recycle(
         self,
@@ -335,7 +337,24 @@ class PoolService:
                 raise NotFound(f"resource not found: {resource_id}")
             if resources[0]["state"] != "dirty":
                 raise StateConflict(f"resource must be dirty to recycle: {resource_id}")
-        return [self._recycle_one(resource) for resource in resources]
+        return self._run_hook_batch(resources, self._recycle_one, "recycle")
+
+    @staticmethod
+    def _run_hook_batch(
+        resources: list[dict[str, Any]],
+        operation: Callable[[dict[str, Any]], dict[str, Any]],
+        phase: str,
+    ) -> list[dict[str, Any]]:
+        results: list[dict[str, Any]] = []
+        failures: list[str] = []
+        for resource in resources:
+            try:
+                results.append(operation(resource))
+            except HookFailed as exc:
+                failures.append(str(exc))
+        if failures:
+            raise HookFailed(f"{phase} failed for {len(failures)} resource(s): {failures[0]}")
+        return results
 
     def _select_resources(
         self,
@@ -433,6 +452,8 @@ class PoolService:
         executable = resource["class"]["hooks"].get("recycle")
         if executable is None:
             raise HookFailed(f"no recycle hook configured for class {resource['class_name']}")
+        if resource["class"]["hooks"].get("check") is None:
+            raise HookFailed(f"no check hook configured for class {resource['class_name']}")
         started_at = self._timestamp()
         event_id = make_id("event", started_at)
         with self.database.write() as connection:

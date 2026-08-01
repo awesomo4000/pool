@@ -178,6 +178,42 @@ def test_recycle_class_dirty_selects_only_dirty_resources(tmp_path: Path) -> Non
     assert db.status()[0]["state"] == "ready"
 
 
+def test_class_check_processes_all_resources_before_reporting_failure(tmp_path: Path) -> None:
+    db = hooked_database(tmp_path, check_exit=10, resources=2)
+    service(db).mark("vm-01", "dirty", note=None, force=True)
+    service(db).mark("vm-02", "dirty", note=None, force=True)
+
+    with pytest.raises(HookFailed):
+        service(db).check(class_name="vm")
+
+    finished = [event for event in db.history() if event["event_type"] == "health_check_finished"]
+    assert [event["resource_id"] for event in finished] == ["vm-01", "vm-02"]
+
+
+def test_class_recycle_processes_all_resources_before_reporting_failure(
+    tmp_path: Path,
+) -> None:
+    db = hooked_database(tmp_path, recycle_exit=10, resources=2)
+    service(db).mark("vm-01", "dirty", note=None, force=True)
+    service(db).mark("vm-02", "dirty", note=None, force=True)
+
+    with pytest.raises(HookFailed):
+        service(db).recycle(class_name="vm", dirty=True)
+
+    finished = [event for event in db.history() if event["event_type"] == "recycle_finished"]
+    assert [event["resource_id"] for event in finished] == ["vm-01", "vm-02"]
+
+
+def test_recycle_validates_check_hook_before_changing_state(tmp_path: Path) -> None:
+    db = hooked_database(tmp_path, include_check=False)
+    service(db).mark("vm-01", "dirty", note=None, force=True)
+
+    with pytest.raises(HookFailed, match="no check hook"):
+        service(db).recycle(resource_id="vm-01")
+
+    assert db.status()[0]["state"] == "dirty"
+
+
 def test_missing_check_hook_fails_without_changing_state(tmp_path: Path) -> None:
     db = hooked_database(tmp_path, include_check=False)
     service(db).mark("vm-01", "dirty", note=None, force=True)

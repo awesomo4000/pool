@@ -100,6 +100,19 @@ def test_initialize_rejects_database_with_inventory(
         db.initialize(pool_config)
 
 
+def test_initialize_rejects_classes_only_database(tmp_path: Path) -> None:
+    config = PoolConfig(
+        source=tmp_path / "pool.yaml",
+        classes={"empty": ClassConfig("empty", 60)},
+        resources=(),
+    )
+    db = Database(tmp_path / "pool.sqlite")
+    db.initialize(config)
+
+    with pytest.raises(StateConflict, match="already initialized"):
+        db.initialize(config)
+
+
 def test_connections_enable_foreign_keys_wal_and_busy_timeout(
     tmp_path: Path, pool_config: PoolConfig
 ) -> None:

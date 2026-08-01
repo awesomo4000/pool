@@ -55,12 +55,12 @@ def test_unknown_holder_stays_active_until_ttl(tmp_path: Path) -> None:
     assert db.status()[0]["state"] == "leased"
 
 
-def test_reap_skips_a_lease_changed_after_candidate_scan(tmp_path: Path) -> None:
+def test_reap_skips_same_second_renewal_after_candidate_scan(tmp_path: Path) -> None:
     db = initialized_database(tmp_path)
     lease = service(db).lease("vm", ttl_seconds=60)
-    pool = reaper(db, minutes=2, liveness="alive")
+    pool = reaper(db, minutes=0, liveness="dead")
     candidates = db.active_leases()
-    service(db, now=BASE_TIME + timedelta(minutes=1)).renew(str(lease["lease_id"]), ttl_seconds=600)
+    service(db, now=BASE_TIME).renew(str(lease["lease_id"]), ttl_seconds=600)
 
     assert pool._reap_candidates(candidates) == []
     assert db.status()[0]["state"] == "leased"

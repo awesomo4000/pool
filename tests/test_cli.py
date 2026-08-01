@@ -203,6 +203,27 @@ def test_eval_lease_can_be_renewed_from_the_same_shell(runner: CliRunner, tmp_pa
     assert "Renewed" in result.stdout
 
 
+def test_reap_reclaims_lease_after_invoking_script_exits(runner: CliRunner, tmp_path: Path) -> None:
+    _, database = initialize(runner, tmp_path)
+    result = subprocess.run(
+        [
+            "sh",
+            "-eu",
+            "-c",
+            f"{shlex.quote(sys.executable)} -m pool_cli lease vm "
+            f"--db {shlex.quote(str(database))} --json; :",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+    reaped = runner.invoke(main, ["reap", "--db", str(database), "--json"])
+    assert reaped.exit_code == 0, reaped.output
+    assert json.loads(reaped.output)[0]["lease_state"] == "reclaimed"
+
+
 def test_json_lease_retains_unsafe_metadata(runner: CliRunner, tmp_path: Path) -> None:
     _, database = initialize(runner, tmp_path)
     result = runner.invoke(main, ["lease", "vm", "--db", str(database), "--json"])
@@ -263,12 +284,21 @@ def test_specified_exit_codes(runner: CliRunner, tmp_path: Path) -> None:
     unavailable = runner.invoke(main, ["lease", "vm", "--db", str(database)])
     assert unavailable.exit_code == 3
 
-    not_owned = runner.invoke(
-        main,
-        ["renew", lease_id, "--db", str(database)],
-        env={"POOL_HOLDER_UUID": "wrong"},
+    python = shlex.quote(sys.executable)
+    db = shlex.quote(str(database))
+    not_owned = subprocess.run(
+        [
+            "sh",
+            "-c",
+            f"{python} -m pool_cli renew {shlex.quote(lease_id)} --db {db}; "
+            "status=$?; exit $status",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        start_new_session=True,
     )
-    assert not_owned.exit_code == 5
+    assert not_owned.returncode == 5
 
     released = runner.invoke(
         main,

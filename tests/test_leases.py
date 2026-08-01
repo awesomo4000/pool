@@ -136,6 +136,7 @@ def test_holder_uuid_environment_is_an_exact_owner_match() -> None:
     assert caller_owns(original, different_process, "holder-one") is True
     assert caller_owns(original, different_process, "wrong") is False
     assert caller_owns(original, holder("new-uuid", pid=101), None) is True
+    assert caller_owns(original, holder("new-uuid", pid=101), "wrong") is True
 
 
 @pytest.mark.parametrize(
