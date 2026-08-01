@@ -6,7 +6,7 @@
 
 **Architecture:** A Click command layer delegates workflows to a typed service layer. The service coordinates a single SQLite persistence module, conservative psutil holder identity, and direct subprocess hook execution; no database transaction remains open during a hook.
 
-**Tech Stack:** Python 3.11+, uv, Click 8, PyYAML 6, psutil 6+, stdlib sqlite3, pytest 8, Ruff, hatchling
+**Tech Stack:** Python 3.11+, uv, Click 8, psutil 6+, stdlib `tomllib` and `sqlite3`, pytest 8, Ruff, hatchling
 
 ## Global Constraints
 
@@ -34,25 +34,31 @@
 - Test: `tests/test_config.py`
 
 **Interfaces:**
-- Produces: `parse_duration(value: str) -> int`, `load_config(path: Path) -> PoolConfig`, immutable `ClassConfig`, `ResourceConfig`, `PoolConfig`, `Holder`, `HookResult`, and domain exception classes carrying exit codes.
-- Configuration hook values containing `/` become absolute paths relative to the configuration file; bare names remain unchanged.
+- Produces: `parse_duration(value: str) -> int`, `load_config(path: Path) -> PoolConfig`, `write_starter_config(path: Path) -> Path`, immutable `ClassConfig`, `ResourceConfig`, `PoolConfig`, `Holder`, `HookResult`, and domain exception classes carrying exit codes.
+- Configuration uses TOML. Hook values containing `/` become absolute paths relative to the configuration file; bare names remain unchanged.
 
 - [ ] **Step 1: Create the uv package metadata and write failing configuration tests**
 
-Use a PEP 621 project named `pool-resource-cli`, Python `>=3.11`, dependencies `click>=8.1,<9`, `PyYAML>=6,<7`, and `psutil>=6,<8`, hatchling build configuration for `src/pool_cli`, console script `pool = "pool_cli.cli:main"`, and a `dev` group containing pytest and Ruff. Tests must assert duration units `s`, `m`, `h`, and `d`; reject booleans, malformed durations, duplicate resources, unknown classes, non-scalar metadata, and invalid hook names; and prove relative and bare hook resolution.
+Use a PEP 621 project named `pool-resource-cli`, Python `>=3.11`, dependencies `click>=8.1,<9` and `psutil>=6,<8`, hatchling build configuration for `src/pool_cli`, console script `pool = "pool_cli.cli:main"`, and a `dev` group containing pytest and Ruff. Tests must assert duration units `s`, `m`, `h`, and `d`; reject booleans, malformed durations, duplicate resources, unknown classes, non-scalar metadata, invalid hook names, and empty inventories; and prove relative and bare hook resolution.
 
 ```python
 def test_load_config_resolves_relative_hook(tmp_path: Path) -> None:
-    config = tmp_path / "pool.yaml"
+    config = tmp_path / "pool.toml"
     config.write_text("""
-classes:
-  vm:
-    default_ttl: 15m
-    hooks: {check: hooks/check.sh, recycle: pool-recycle}
-resources:
-  - id: vm-01
-    class: vm
-    metadata: {host: 127.0.0.1, unsafe-key: kept}
+[classes.vm]
+default_ttl = "15m"
+
+[classes.vm.hooks]
+check = "hooks/check.sh"
+recycle = "pool-recycle"
+
+[[resources]]
+id = "vm-01"
+class = "vm"
+
+[resources.metadata]
+host = "127.0.0.1"
+"unsafe-key" = "kept"
 """)
     loaded = load_config(config)
     assert loaded.classes["vm"].default_ttl_seconds == 900
@@ -67,7 +73,7 @@ Expected: failure because `pool_cli.config` does not exist.
 
 - [ ] **Step 3: Implement strict parsing and typed models**
 
-Use frozen dataclasses and string enums for resource/lease states. `parse_duration` accepts only positive integer-plus-unit strings. YAML top-level data must be a mapping with `classes` and `resources`; unknown class keys, resource keys, and hook phases raise `ConfigurationError`. Accept reserved hook phases `check`, `recycle`, `pre_lease`, `post_release`, `on_expire`, and `on_dead_holder`.
+Use frozen dataclasses and string enums for resource/lease states. `parse_duration` accepts only positive integer-plus-unit strings. TOML top-level data must be a table with `classes` and `resources`; unknown class keys, resource keys, and hook phases raise `ConfigurationError`. Accept reserved hook phases `check`, `recycle`, `pre_lease`, `post_release`, `on_expire`, and `on_dead_holder`.
 
 - [ ] **Step 4: Run configuration tests and lint**
 
@@ -267,4 +273,4 @@ Expected: wheel and source distribution build successfully; help lists all ten c
 
 - [ ] **Step 6: Smoke test a real temporary workflow and concurrent leasing**
 
-Create a temporary YAML inventory and executable check/recycle hooks under `/tmp`, initialize a temporary DB, lease and safely evaluate shell output, renew, release dirty, recycle to ready, inspect JSON status/history, and race two lease subprocesses against a one-resource database. Expected: the lifecycle completes, hook events are visible, and the race produces one exit 0 plus one exit 3 without duplicate lease assignment.
+Create a temporary TOML inventory and executable check/recycle hooks under `/tmp`, initialize a temporary DB, lease and safely evaluate shell output, renew, release dirty, recycle to ready, inspect JSON status/history, and race two lease subprocesses against a one-resource database. Expected: the lifecycle completes, hook events are visible, and the race produces one exit 0 plus one exit 3 without duplicate lease assignment.

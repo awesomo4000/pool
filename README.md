@@ -54,38 +54,51 @@ Python 3.11 or newer is required.
 
 ## CONFIGURATION
 
-The inventory is a YAML file. Classes define lease policy and hooks; resources provide stable IDs and arbitrary scalar metadata.
+The inventory is a TOML file. Classes define lease policy and hooks; resources provide stable IDs and arbitrary scalar metadata.
 
-```yaml
-classes:
-  test-vm:
-    default_ttl: 15m
-    stale_policy: dirty
-    direct_ready_on_clean_release: false
-    hooks:
-      check: ./pool-hooks/check.sh
-      recycle: ./pool-hooks/recycle.sh
+```toml
+[classes.test-vm]
+default_ttl = "15m"
+stale_policy = "dirty"
+direct_ready_on_clean_release = false
 
-resources:
-  - id: test-vm-01
-    class: test-vm
-    metadata:
-      host: 127.0.0.1
-      ssh_port: 2222
+[classes.test-vm.hooks]
+check = "../pool-hooks/check.sh"
+recycle = "../pool-hooks/recycle.sh"
 
-  - id: test-vm-02
-    class: test-vm
-    metadata:
-      host: 127.0.0.1
-      ssh_port: 2223
+[[resources]]
+id = "test-vm-01"
+class = "test-vm"
+
+[resources.metadata]
+host = "127.0.0.1"
+ssh_port = 2222
+
+[[resources]]
+id = "test-vm-02"
+class = "test-vm"
+
+[resources.metadata]
+host = "127.0.0.1"
+ssh_port = 2223
 ```
 
 Hook paths containing `/` are resolved relative to the configuration file. Bare executable names are found through `PATH`.
 
-Initialize the database once:
+The first zero-option initialization creates a commented starter inventory:
 
 ```sh
-pool init --config pool.yaml --db .pool/pool.sqlite
+pool init
+$EDITOR .pool/pool.toml
+pool init
+```
+
+The first command creates `.pool/pool.toml` and stops without creating a database. After at least one class and resource are configured, the second command imports the inventory into `.pool/pool.sqlite`. Neither file is overwritten.
+
+Use explicit paths when the project layout differs:
+
+```sh
+pool init --config path/to/pool.toml --db path/to/pool.sqlite
 ```
 
 The database path is selected in this order:
@@ -94,11 +107,11 @@ The database path is selected in this order:
 2. `POOL_DB`
 3. `.pool/pool.sqlite`
 
-A convenient project setup is:
+For example:
 
 ```sh
 export POOL_DB="$PWD/.pool/pool.sqlite"
-pool init --config pool.yaml
+pool init
 ```
 
 ## BASIC USE
@@ -290,8 +303,8 @@ Events include acquisitions, renewals, releases, expiration, reclamation, checks
 
 ## FILES
 
-`pool.yaml`
-: Resource classes, hook configuration, and inventory.
+`.pool/pool.toml`
+: Default resource classes, hook configuration, and inventory.
 
 `.pool/pool.sqlite`
 : Default SQLite state and history database.

@@ -30,7 +30,7 @@ def holder(uuid: str = "holder-one", *, pid: int = 101) -> Holder:
 
 def initialized_database(tmp_path: Path, *, direct_ready: bool = False) -> Database:
     config = PoolConfig(
-        source=tmp_path / "pool.yaml",
+        source=tmp_path / "pool.toml",
         classes={"vm": ClassConfig("vm", 600, direct_ready_on_clean_release=direct_ready)},
         resources=(
             ResourceConfig(

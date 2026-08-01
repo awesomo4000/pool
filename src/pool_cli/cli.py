@@ -7,7 +7,12 @@ from typing import Any, ParamSpec, TypeVar
 
 import click
 
-from pool_cli.config import load_config, parse_duration
+from pool_cli.config import (
+    DEFAULT_CONFIG_PATH,
+    load_config,
+    parse_duration,
+    write_starter_config,
+)
 from pool_cli.database import Database
 from pool_cli.errors import ConfigurationError, PoolError
 from pool_cli.output import render_json, render_lease_shell
@@ -69,18 +74,35 @@ def main() -> None:
 @click.option(
     "--config",
     "config_path",
-    type=click.Path(path_type=Path, exists=True, dir_okay=False),
-    required=True,
+    type=click.Path(path_type=Path, dir_okay=False),
+    default=DEFAULT_CONFIG_PATH,
+    show_default=True,
 )
 @db_option
 @json_option
 def init_command(config_path: Path, database_path: Path, json_output: bool) -> None:
-    """Initialize a database from a YAML inventory."""
+    """Create a starter TOML inventory or initialize its database."""
+    if not config_path.expanduser().exists():
+        created_path = write_starter_config(config_path)
+        result = {
+            "config": str(created_path),
+            "created": True,
+            "database": None,
+        }
+        _emit(
+            result,
+            json_output,
+            f"Created starter config at {created_path}; edit it and run pool init again",
+        )
+        return
+
     config = load_config(config_path)
     database = Database(database_path)
     database.initialize(config)
     result = {
+        "config": str(config.source),
         "database": str(database.path),
+        "created": False,
         "classes": len(config.classes),
         "resources": len(config.resources),
     }

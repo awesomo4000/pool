@@ -11,7 +11,7 @@ from pool_cli.models import ClassConfig, PoolConfig, ResourceConfig
 @pytest.fixture
 def pool_config(tmp_path: Path) -> PoolConfig:
     return PoolConfig(
-        source=tmp_path / "pool.yaml",
+        source=tmp_path / "pool.toml",
         classes={
             "vm": ClassConfig(
                 name="vm",
@@ -102,7 +102,7 @@ def test_initialize_rejects_database_with_inventory(
 
 def test_initialize_rejects_classes_only_database(tmp_path: Path) -> None:
     config = PoolConfig(
-        source=tmp_path / "pool.yaml",
+        source=tmp_path / "pool.toml",
         classes={"empty": ClassConfig("empty", 60)},
         resources=(),
     )

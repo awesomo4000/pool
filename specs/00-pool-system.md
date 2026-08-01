@@ -270,11 +270,14 @@ Forced operations must be recorded in the audit log.
 
 ### `pool init`
 
-Initialize a pool database from a config file.
+Create the default inventory when it is absent, or initialize a pool database from an existing config file.
 
 ```sh
-pool init --config pool.yaml --db .pool/pool.sqlite
+pool init
+pool init --config path/to/pool.toml --db path/to/pool.sqlite
 ```
+
+With no options, the config is `.pool/pool.toml` and the database is `.pool/pool.sqlite`. Creating a starter config and initializing the database are separate invocations so an empty inventory is never imported.
 
 ### `pool status`
 
@@ -409,34 +412,37 @@ Resource inventory should be defined in a human-editable config file. The config
 
 Example:
 
-```yaml
-classes:
-  qemu-netbsd603-i386:
-    default_ttl: 15m
-    stale_policy: dirty
-    direct_ready_on_clean_release: false
-    hooks:
-      check: ./pool-hooks/netbsd6/check.sh
-      recycle: ./pool-hooks/netbsd6/recycle.sh
-      pre_lease: ./pool-hooks/netbsd6/pre-lease.sh
-      post_release: ./pool-hooks/netbsd6/post-release.sh
+```toml
+[classes.qemu-netbsd603-i386]
+default_ttl = "15m"
+stale_policy = "dirty"
+direct_ready_on_clean_release = false
 
-resources:
-  - id: bug08-vm-01
-    class: qemu-netbsd603-i386
-    metadata:
-      host: 127.0.0.1
-      ipp_port: 16631
-      ssh_port: 2222
-      qemu_name: ricoh-netbsd6-01
+[classes.qemu-netbsd603-i386.hooks]
+check = "../pool-hooks/netbsd6/check.sh"
+recycle = "../pool-hooks/netbsd6/recycle.sh"
+pre_lease = "../pool-hooks/netbsd6/pre-lease.sh"
+post_release = "../pool-hooks/netbsd6/post-release.sh"
 
-  - id: bug08-vm-02
-    class: qemu-netbsd603-i386
-    metadata:
-      host: 127.0.0.1
-      ipp_port: 16632
-      ssh_port: 2223
-      qemu_name: ricoh-netbsd6-02
+[[resources]]
+id = "bug08-vm-01"
+class = "qemu-netbsd603-i386"
+
+[resources.metadata]
+host = "127.0.0.1"
+ipp_port = 16631
+ssh_port = 2222
+qemu_name = "ricoh-netbsd6-01"
+
+[[resources]]
+id = "bug08-vm-02"
+class = "qemu-netbsd603-i386"
+
+[resources.metadata]
+host = "127.0.0.1"
+ipp_port = 16632
+ssh_port = 2223
+qemu_name = "ricoh-netbsd6-02"
 ```
 
 Metadata keys are arbitrary strings. `pool lease` prints them as uppercase shell variables when possible:
@@ -768,7 +774,9 @@ The MVP does not need a daemon or `pool run`, but it must prove the core extensi
 ## Example workflow
 
 ```sh
-pool init --config pool.yaml --db .pool/pool.sqlite
+pool init
+$EDITOR .pool/pool.toml
+pool init
 
 # Acquire a fresh resource.
 eval "$(pool lease qemu-netbsd603-i386 --purpose bug08-overlap --ttl 15m)"
@@ -790,7 +798,7 @@ pool status
 
 These can be resolved during implementation:
 
-1. Config format: YAML is friendlier; JSON avoids an extra dependency. MVP may support JSON first and YAML later.
+1. Config format is TOML, parsed with the Python standard library.
 2. Holder start-time support varies by OS. macOS, Linux, and BSD need separate implementations.
 3. Whether `pool run` belongs in v1 or v2.
 4. Whether `check` should run automatically before every lease or only when a resource enters `ready` through explicit `pool check` / `pool recycle`.

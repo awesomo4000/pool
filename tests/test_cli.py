@@ -24,22 +24,24 @@ def write_config(tmp_path: Path, *, check_exit: int = 0) -> Path:
     recycle = tmp_path / "recycle.sh"
     recycle.write_text("#!/bin/sh\necho recycled-$RESOURCE_ID\nexit 0\n")
     recycle.chmod(0o755)
-    config = tmp_path / "pool.yaml"
+    config = tmp_path / "pool.toml"
     config.write_text(
         f"""
-classes:
-  vm:
-    default_ttl: 10m
-    hooks:
-      check: {check}
-      recycle: {recycle}
-resources:
-  - id: vm-01
-    class: vm
-    metadata:
-      host: 127.0.0.1
-      label: value with spaces
-      unsafe-key: json-only
+[classes.vm]
+default_ttl = "10m"
+
+[classes.vm.hooks]
+check = "{check}"
+recycle = "{recycle}"
+
+[[resources]]
+id = "vm-01"
+class = "vm"
+
+[resources.metadata]
+host = "127.0.0.1"
+label = "value with spaces"
+"unsafe-key" = "json-only"
 """
     )
     return config
@@ -77,6 +79,53 @@ def test_help_lists_complete_command_set(runner: CliRunner) -> None:
         assert command in result.output
 
 
+def test_init_without_options_creates_default_starter_only(runner: CliRunner) -> None:
+    with runner.isolated_filesystem():
+        result = runner.invoke(main, ["init", "--json"])
+
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.output) == {
+            "config": str(Path(".pool/pool.toml").resolve()),
+            "created": True,
+            "database": None,
+        }
+        assert Path(".pool/pool.toml").exists()
+        assert not Path(".pool/pool.sqlite").exists()
+
+
+def test_second_default_init_uses_edited_starter(runner: CliRunner, tmp_path: Path) -> None:
+    inventory = write_config(tmp_path).read_text()
+    with runner.isolated_filesystem():
+        first = runner.invoke(main, ["init"])
+        assert first.exit_code == 0, first.output
+        Path(".pool/pool.toml").write_text(inventory)
+
+        second = runner.invoke(main, ["init", "--json"])
+
+        assert second.exit_code == 0, second.output
+        result = json.loads(second.output)
+        assert result["config"] == str(Path(".pool/pool.toml").resolve())
+        assert result["database"] == str(Path(".pool/pool.sqlite").resolve())
+        assert result["created"] is False
+        assert result["resources"] == 1
+        assert Path(".pool/pool.sqlite").exists()
+
+
+def test_init_scaffolds_explicit_missing_config(runner: CliRunner, tmp_path: Path) -> None:
+    config = tmp_path / "custom" / "inventory.toml"
+    database = tmp_path / "custom.sqlite"
+
+    result = runner.invoke(
+        main,
+        ["init", "--config", str(config), "--db", str(database), "--json"],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert config.exists()
+    assert not database.exists()
+    assert json.loads(result.output)["config"] == str(config.resolve())
+
+
 def test_db_option_overrides_environment(runner: CliRunner, tmp_path: Path) -> None:
     explicit = tmp_path / "explicit.sqlite"
     environment = tmp_path / "environment.sqlite"
@@ -108,7 +157,7 @@ def test_environment_database_and_project_default(runner: CliRunner, tmp_path: P
     assert environment.exists()
 
     with runner.isolated_filesystem():
-        local_config = Path("pool.yaml")
+        local_config = Path("pool.toml")
         local_config.write_text(config.read_text())
         result = runner.invoke(main, ["init", "--config", str(local_config)])
         assert result.exit_code == 0, result.output

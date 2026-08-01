@@ -40,7 +40,7 @@ def hooked_database(
     if include_check:
         hooks["check"] = executable_hook(tmp_path, "check.sh", check_exit)
     config = PoolConfig(
-        source=tmp_path / "pool.yaml",
+        source=tmp_path / "pool.toml",
         classes={"vm": ClassConfig("vm", 600, hooks=hooks)},
         resources=tuple(
             ResourceConfig(

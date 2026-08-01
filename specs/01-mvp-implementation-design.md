@@ -8,14 +8,14 @@ The project uses a `src/` Python package, a PEP 621 `pyproject.toml`, a locked `
 
 ## Considered approaches
 
-1. **Click plus focused service modules (selected).** Click provides stable Unix argument handling and exit behavior. The standard-library SQLite driver owns persistence, PyYAML loads the required human-editable inventory, and psutil supplies cross-platform process creation times. This adds three small runtime dependencies but avoids writing fragile platform parsers and CLI plumbing.
-2. **Standard library only.** `argparse`, JSON configuration, and OS-specific `/proc`/`ps` probes minimize dependencies. This conflicts with the YAML-first configuration in the specification and creates substantially more platform-specific identity code.
+1. **Click plus focused service modules (selected).** Click provides stable Unix argument handling and exit behavior. Standard-library `sqlite3` and `tomllib` own persistence and inventory parsing, while psutil supplies cross-platform process creation times. This keeps runtime dependencies to Click and psutil without writing fragile platform probes or CLI plumbing.
+2. **Standard library only.** `argparse` and OS-specific `/proc` or `ps` probes minimize dependencies but create substantially more platform-specific identity and command-line code.
 3. **Typer, Pydantic, SQLAlchemy, and Rich.** These libraries accelerate schema and presentation work but add framework weight, startup cost, and abstractions that are unnecessary for a local transactional CLI.
 
 ## Package boundaries
 
 - `pool_cli.cli`: Click commands, shared `--db` resolution, rendering, and exception-to-exit-code mapping.
-- `pool_cli.config`: YAML parsing, strict inventory validation, duration parsing, and hook path resolution relative to the configuration file.
+- `pool_cli.config`: TOML parsing, strict inventory validation, starter creation, duration parsing, and hook path resolution relative to the configuration file.
 - `pool_cli.database`: schema creation, connections, `BEGIN IMMEDIATE` transactions, state mutations, query projection, and audit event insertion.
 - `pool_cli.identity`: holder capture, caller matching, and conservative local-process liveness checks using parent PID plus process creation time.
 - `pool_cli.hooks`: direct executable invocation, environment construction, output capture, and hook exit classification.
@@ -27,9 +27,9 @@ The database module is the only layer that emits SQL. The hook module never chan
 
 ## Configuration decisions
 
-Configuration is YAML. Class names and resource IDs must be nonempty strings. A class accepts `default_ttl`, `stale_policy`, `direct_ready_on_clean_release`, and `hooks`. Resource metadata values must be scalar strings, integers, floats, booleans, or null so they can be stored and exported predictably. Each resource must reference a declared class, and resource IDs must be unique.
+Configuration is TOML. Class names and resource IDs must be nonempty strings. A class accepts `default_ttl`, `stale_policy`, `direct_ready_on_clean_release`, and `hooks`. Resource metadata values must be scalar strings, integers, floats, or booleans so they can be stored and exported predictably; TOML arrays, tables, and date/time values are rejected. Each resource must reference a declared class, resource IDs must be unique, and an inventory needs at least one class and resource before database initialization.
 
-`check` and `recycle` hooks are configured per class but are required only when their commands execute. Hook paths containing a slash are resolved relative to the YAML file and stored as absolute paths. Bare executable names remain bare so normal `PATH` lookup works. Reserved hook names are accepted and stored, but MVP executes only `check` and `recycle`.
+`check` and `recycle` hooks are configured per class but are required only when their commands execute. Hook paths containing a slash are resolved relative to the TOML file and stored as absolute paths. Bare executable names remain bare so normal `PATH` lookup works. Reserved hook names are accepted and stored, but MVP executes only `check` and `recycle`.
 
 ## Persistence and concurrency
 

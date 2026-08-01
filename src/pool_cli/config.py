@@ -1,13 +1,44 @@
-"""Strict YAML inventory loading."""
+"""Strict TOML inventory loading and starter creation."""
 
+import os
 import re
+import tempfile
+import tomllib
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
-import yaml
-
 from pool_cli.errors import ConfigurationError
 from pool_cli.models import ClassConfig, PoolConfig, ResourceConfig, Scalar
+
+DEFAULT_CONFIG_PATH = Path(".pool/pool.toml")
+
+_STARTER_CONFIG = """# pool resource inventory
+#
+# Define one or more resource classes, then add resources belonging to them.
+# Hook paths containing a slash are relative to this file.
+
+[classes]
+
+# Example class:
+# [classes.test-vm]
+# default_ttl = "15m"
+# stale_policy = "dirty"
+# direct_ready_on_clean_release = false
+#
+# [classes.test-vm.hooks]
+# check = "../pool-hooks/check.sh"
+# recycle = "../pool-hooks/recycle.sh"
+#
+# Example resource:
+# [[resources]]
+# id = "test-vm-01"
+# class = "test-vm"
+#
+# [resources.metadata]
+# host = "127.0.0.1"
+# ssh_port = 2222
+"""
 
 _DURATION = re.compile(r"^([1-9][0-9]*)([smhd])$")
 _DURATION_MULTIPLIER = {"s": 1, "m": 60, "h": 3600, "d": 86400}
@@ -30,22 +61,63 @@ def parse_duration(value: str) -> int:
     return int(amount) * _DURATION_MULTIPLIER[unit]
 
 
+def write_starter_config(path: Path = DEFAULT_CONFIG_PATH) -> Path:
+    """Atomically create a starter inventory without overwriting an existing file."""
+    destination = path.expanduser().resolve()
+    try:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise ConfigurationError(f"cannot create config {destination}: {exc}") from exc
+
+    temporary_path: Path | None = None
+    try:
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=destination.parent,
+                prefix=f".{destination.name}.",
+                delete=False,
+            ) as stream:
+                temporary_path = Path(stream.name)
+                stream.write(_STARTER_CONFIG)
+        except OSError as exc:
+            raise ConfigurationError(f"cannot create config {destination}: {exc}") from exc
+
+        try:
+            os.link(temporary_path, destination)
+        except FileExistsError as exc:
+            raise ConfigurationError(f"configuration already exists: {destination}") from exc
+        except OSError as exc:
+            raise ConfigurationError(f"cannot create config {destination}: {exc}") from exc
+    finally:
+        if temporary_path is not None:
+            with suppress(OSError):
+                temporary_path.unlink()
+    return destination
+
+
 def load_config(path: Path) -> PoolConfig:
-    """Load and validate a pool inventory from YAML."""
+    """Load and validate a pool inventory from TOML."""
     source = path.expanduser().resolve()
     try:
-        raw = yaml.safe_load(source.read_text())
+        with source.open("rb") as stream:
+            raw = tomllib.load(stream)
     except OSError as exc:
         raise ConfigurationError(f"cannot read config {path}: {exc}") from exc
-    except yaml.YAMLError as exc:
-        raise ConfigurationError(f"invalid YAML in {path}: {exc}") from exc
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigurationError(f"invalid TOML in {path}: {exc}") from exc
 
     root = _mapping(raw, "configuration")
     _reject_unknown(root, _TOP_LEVEL_KEYS, "top-level option")
-    raw_classes = _mapping(root.get("classes"), "classes")
-    raw_resources = root.get("resources")
+    raw_classes = _mapping(root.get("classes", {}), "classes")
+    if not raw_classes:
+        raise ConfigurationError("configuration must define at least one class")
+    raw_resources = root.get("resources", [])
     if not isinstance(raw_resources, list):
         raise ConfigurationError("resources must be a list")
+    if not raw_resources:
+        raise ConfigurationError("configuration must define at least one resource")
 
     classes: dict[str, ClassConfig] = {}
     for name, value in raw_classes.items():
@@ -127,7 +199,7 @@ def _parse_metadata(value: Any, resource_id: str) -> dict[str, Scalar]:
     for key, item in metadata.items():
         if not isinstance(key, str):
             raise ConfigurationError(f"metadata key for resource {resource_id!r} must be a string")
-        if item is not None and not isinstance(item, (str, int, float, bool)):
+        if not isinstance(item, (str, int, float, bool)):
             raise ConfigurationError(f"metadata value for {resource_id!r}.{key} must be a scalar")
         result[key] = item
     return result
