@@ -1,0 +1,188 @@
+import os
+from pathlib import Path
+
+import pytest
+
+from pool_cli.database import Database
+from pool_cli.errors import HookFailed, StateConflict
+from pool_cli.hooks import build_hook_environment, run_hook
+from pool_cli.models import ClassConfig, PoolConfig, ResourceConfig
+from pool_cli.service import PoolService
+from tests.test_leases import holder
+
+
+def executable_hook(tmp_path: Path, name: str, exit_code: int) -> str:
+    hook = tmp_path / name
+    hook.write_text(
+        f"""#!/bin/sh
+set -eu
+printf 'phase=%s\\n' "$2"
+printf 'resource=%s\\n' "$RESOURCE_ID"
+printf 'event=%s\\n' "$POOL_EVENT_ID"
+printf 'host=%s\\n' "$HOST"
+printf 'stderr-line\\n' >&2
+exit {exit_code}
+"""
+    )
+    hook.chmod(0o755)
+    return str(hook)
+
+
+def hooked_database(
+    tmp_path: Path,
+    *,
+    check_exit: int = 0,
+    recycle_exit: int = 0,
+    include_check: bool = True,
+    resources: int = 1,
+) -> Database:
+    hooks = {"recycle": executable_hook(tmp_path, "recycle.sh", recycle_exit)}
+    if include_check:
+        hooks["check"] = executable_hook(tmp_path, "check.sh", check_exit)
+    config = PoolConfig(
+        source=tmp_path / "pool.yaml",
+        classes={"vm": ClassConfig("vm", 600, hooks=hooks)},
+        resources=tuple(
+            ResourceConfig(
+                f"vm-{index:02d}",
+                "vm",
+                {"host": "127.0.0.1", "bad-key": "not exported"},
+            )
+            for index in range(1, resources + 1)
+        ),
+    )
+    db = Database(tmp_path / "pool.sqlite")
+    db.initialize(config)
+    return db
+
+
+def service(db: Database) -> PoolService:
+    return PoolService(db, holder_factory=holder)
+
+
+def test_run_hook_uses_fixed_argv_and_captures_output(tmp_path: Path) -> None:
+    hook = executable_hook(tmp_path, "direct.sh", 0)
+    environment = {
+        "RESOURCE_ID": "safe-01",
+        "POOL_EVENT_ID": "event-1",
+        "HOST": "127.0.0.1",
+    }
+
+    result = run_hook(hook, "check", environment)
+
+    assert result.exit_code == 0
+    assert "phase=check" in result.stdout
+    assert "resource=safe-01" in result.stdout
+    assert result.stderr == "stderr-line\n"
+
+
+def test_build_hook_environment_exports_only_safe_metadata(tmp_path: Path) -> None:
+    resource = {
+        "id": "vm-01",
+        "class_name": "vm",
+        "state": "dirty",
+        "metadata": {"host": "127.0.0.1", "bad-key": "hidden", "enabled": True},
+    }
+    environment = build_hook_environment(Database(tmp_path / "pool.sqlite"), "event-1", resource)
+    assert environment["RESOURCE_ID"] == "vm-01"
+    assert environment["RESOURCE_STATE"] == "dirty"
+    assert environment["HOST"] == "127.0.0.1"
+    assert environment["ENABLED"] == "true"
+    assert "BAD-KEY" not in environment
+    assert environment["PATH"] == os.environ["PATH"]
+
+
+def test_successful_check_marks_resource_ready_and_audits_output(tmp_path: Path) -> None:
+    db = hooked_database(tmp_path)
+    service(db).mark("vm-01", "dirty", note=None, force=True)
+
+    results = service(db).check(resource_id="vm-01")
+
+    assert results[0]["resource_state"] == "ready"
+    assert results[0]["exit_code"] == 0
+    assert db.status()[0]["health"] == "green"
+    assert [event["event_type"] for event in db.history()][-2:] == [
+        "health_check_started",
+        "health_check_finished",
+    ]
+    assert "phase=check" in db.history()[-1]["details"]["stdout"]
+    assert db.history()[-1]["details"]["stderr"] == "stderr-line\n"
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "state"), [(10, "dirty"), (20, "dead"), (1, "dirty"), (2, "dirty")]
+)
+def test_failed_check_commits_safe_state_before_raising(
+    tmp_path: Path, exit_code: int, state: str
+) -> None:
+    db = hooked_database(tmp_path, check_exit=exit_code)
+    service(db).mark("vm-01", "dirty", note=None, force=True)
+
+    with pytest.raises(HookFailed) as error:
+        service(db).check(resource_id="vm-01")
+
+    assert error.value.exit_code == 6
+    assert db.status()[0]["state"] == state
+    assert db.history()[-1]["details"]["exit_code"] == exit_code
+
+
+def test_recycle_success_runs_check_and_reaches_ready(tmp_path: Path) -> None:
+    db = hooked_database(tmp_path)
+    service(db).mark("vm-01", "dirty", note=None, force=True)
+
+    results = service(db).recycle(resource_id="vm-01")
+
+    assert results == [
+        {
+            "resource_id": "vm-01",
+            "resource_state": "ready",
+            "recycle_exit_code": 0,
+            "check_exit_code": 0,
+        }
+    ]
+    assert [event["event_type"] for event in db.history()][-4:] == [
+        "recycle_started",
+        "recycle_finished",
+        "health_check_started",
+        "health_check_finished",
+    ]
+
+
+@pytest.mark.parametrize(("exit_code", "state"), [(10, "dirty"), (20, "dead"), (1, "dirty")])
+def test_failed_recycle_commits_safe_state_before_raising(
+    tmp_path: Path, exit_code: int, state: str
+) -> None:
+    db = hooked_database(tmp_path, recycle_exit=exit_code)
+    service(db).mark("vm-01", "dirty", note=None, force=True)
+
+    with pytest.raises(HookFailed):
+        service(db).recycle(resource_id="vm-01")
+
+    assert db.status()[0]["state"] == state
+    assert db.history()[-1]["event_type"] == "recycle_finished"
+
+
+def test_recycle_requires_dirty_resource(tmp_path: Path) -> None:
+    db = hooked_database(tmp_path)
+    with pytest.raises(StateConflict, match="must be dirty"):
+        service(db).recycle(resource_id="vm-01")
+
+
+def test_recycle_class_dirty_selects_only_dirty_resources(tmp_path: Path) -> None:
+    db = hooked_database(tmp_path, resources=2)
+    service(db).mark("vm-02", "dirty", note=None, force=True)
+
+    results = service(db).recycle(class_name="vm", dirty=True)
+
+    assert [result["resource_id"] for result in results] == ["vm-02"]
+    assert db.status()[0]["state"] == "ready"
+
+
+def test_missing_check_hook_fails_without_changing_state(tmp_path: Path) -> None:
+    db = hooked_database(tmp_path, include_check=False)
+    service(db).mark("vm-01", "dirty", note=None, force=True)
+
+    with pytest.raises(HookFailed, match="no check hook"):
+        service(db).check(resource_id="vm-01")
+
+    assert db.status()[0]["state"] == "dirty"

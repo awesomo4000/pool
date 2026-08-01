@@ -214,6 +214,37 @@ class Database:
                 if (lease := self.get_lease(connection, row["id"])) is not None
             ]
 
+    def list_resources(
+        self,
+        *,
+        resource_id: str | None = None,
+        class_name: str | None = None,
+        states: set[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        parameters: list[object] = []
+        if resource_id is not None:
+            clauses.append("id = ?")
+            parameters.append(resource_id)
+        if class_name is not None:
+            clauses.append("class_name = ?")
+            parameters.append(class_name)
+        if states:
+            placeholders = ", ".join("?" for _ in states)
+            clauses.append(f"state IN ({placeholders})")
+            parameters.extend(sorted(states))
+        query = "SELECT id FROM resources"
+        if clauses:
+            query += " WHERE " + " AND ".join(clauses)
+        query += " ORDER BY id"
+        with self.connect() as connection:
+            identifiers = connection.execute(query, parameters).fetchall()
+            return [
+                resource
+                for row in identifiers
+                if (resource := self.get_resource(connection, row["id"])) is not None
+            ]
+
     def get_class(self, connection: sqlite3.Connection, class_name: str) -> dict[str, Any] | None:
         row = connection.execute(
             """

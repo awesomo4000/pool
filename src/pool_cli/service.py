@@ -9,11 +9,13 @@ from typing import Any
 from pool_cli.database import Database, make_id
 from pool_cli.errors import (
     ConfigurationError,
+    HookFailed,
     NoResourceAvailable,
     NotFound,
     NotOwned,
     StateConflict,
 )
+from pool_cli.hooks import build_hook_environment, run_hook
 from pool_cli.identity import caller_owns, capture_holder, holder_liveness
 from pool_cli.models import Holder, Liveness
 
@@ -294,6 +296,220 @@ class PoolService:
             "previous_state": previous,
             "resource_state": state,
         }
+
+    def check(
+        self,
+        *,
+        resource_id: str | None = None,
+        class_name: str | None = None,
+        all_resources: bool = False,
+    ) -> list[dict[str, Any]]:
+        resources = self._select_resources(
+            resource_id=resource_id,
+            class_name=class_name,
+            all_resources=all_resources,
+            states={"ready", "dirty", "dead"},
+        )
+        return [
+            self._check_one(resource, allowed_states={resource["state"]}) for resource in resources
+        ]
+
+    def recycle(
+        self,
+        *,
+        resource_id: str | None = None,
+        class_name: str | None = None,
+        dirty: bool = False,
+    ) -> list[dict[str, Any]]:
+        if (resource_id is None) == (class_name is None):
+            raise ConfigurationError("select one resource or one class")
+        if class_name is not None and not dirty:
+            raise ConfigurationError("class recycling requires --dirty")
+        resources = self.database.list_resources(
+            resource_id=resource_id,
+            class_name=class_name,
+            states={"dirty"} if class_name is not None else None,
+        )
+        if resource_id is not None:
+            if not resources:
+                raise NotFound(f"resource not found: {resource_id}")
+            if resources[0]["state"] != "dirty":
+                raise StateConflict(f"resource must be dirty to recycle: {resource_id}")
+        return [self._recycle_one(resource) for resource in resources]
+
+    def _select_resources(
+        self,
+        *,
+        resource_id: str | None,
+        class_name: str | None,
+        all_resources: bool,
+        states: set[str],
+    ) -> list[dict[str, Any]]:
+        if sum((resource_id is not None, class_name is not None, all_resources)) != 1:
+            raise ConfigurationError("select one resource, one class, or --all")
+        resources = self.database.list_resources(
+            resource_id=resource_id,
+            class_name=class_name,
+            states=None if resource_id is not None else states,
+        )
+        if resource_id is not None:
+            if not resources:
+                raise NotFound(f"resource not found: {resource_id}")
+            if resources[0]["state"] not in states:
+                raise StateConflict(
+                    f"resource {resource_id} cannot be checked from state {resources[0]['state']}"
+                )
+        return resources
+
+    def _check_one(self, resource: dict[str, Any], *, allowed_states: set[str]) -> dict[str, Any]:
+        executable = resource["class"]["hooks"].get("check")
+        if executable is None:
+            raise HookFailed(f"no check hook configured for class {resource['class_name']}")
+        started_at = self._timestamp()
+        event_id = make_id("event", started_at)
+        original_state = resource["state"]
+        with self.database.write() as connection:
+            current = self.database.get_resource(connection, resource["id"])
+            if current is None:
+                raise NotFound(f"resource not found: {resource['id']}")
+            if current["state"] not in allowed_states:
+                raise StateConflict(
+                    f"resource {resource['id']} changed from state {original_state}"
+                )
+            if not self.database.update_resource(
+                connection,
+                resource["id"],
+                state="checking",
+                updated_at=started_at,
+                expected_state=current["state"],
+            ):
+                raise StateConflict(f"resource changed concurrently: {resource['id']}")
+            self.database.add_event(
+                connection,
+                event_type="health_check_started",
+                resource_id=resource["id"],
+                details={"previous_state": current["state"]},
+                occurred_at=started_at,
+                event_id=event_id,
+            )
+        environment = build_hook_environment(self.database, event_id, resource)
+        result = run_hook(executable, "check", environment)
+        final_state, health = self._check_result_state(result.exit_code)
+        finished_at = self._timestamp()
+        with self.database.write() as connection:
+            if not self.database.update_resource(
+                connection,
+                resource["id"],
+                state=final_state,
+                health=health,
+                updated_at=finished_at,
+                expected_state="checking",
+            ):
+                raise StateConflict(f"resource changed during check: {resource['id']}")
+            self.database.add_event(
+                connection,
+                event_type="health_check_finished",
+                resource_id=resource["id"],
+                result=str(result.exit_code),
+                details={
+                    "exit_code": result.exit_code,
+                    "stdout": result.stdout,
+                    "stderr": result.stderr,
+                    "resource_state": final_state,
+                },
+                occurred_at=finished_at,
+            )
+        if result.exit_code != 0:
+            raise HookFailed(
+                f"check hook failed for {resource['id']} with exit code {result.exit_code}"
+            )
+        return {
+            "resource_id": resource["id"],
+            "resource_state": final_state,
+            "exit_code": result.exit_code,
+        }
+
+    def _recycle_one(self, resource: dict[str, Any]) -> dict[str, Any]:
+        executable = resource["class"]["hooks"].get("recycle")
+        if executable is None:
+            raise HookFailed(f"no recycle hook configured for class {resource['class_name']}")
+        started_at = self._timestamp()
+        event_id = make_id("event", started_at)
+        with self.database.write() as connection:
+            current = self.database.get_resource(connection, resource["id"])
+            if current is None:
+                raise NotFound(f"resource not found: {resource['id']}")
+            if current["state"] != "dirty":
+                raise StateConflict(f"resource must be dirty to recycle: {resource['id']}")
+            self.database.update_resource(
+                connection,
+                resource["id"],
+                state="recycling",
+                updated_at=started_at,
+                expected_state="dirty",
+            )
+            self.database.add_event(
+                connection,
+                event_type="recycle_started",
+                resource_id=resource["id"],
+                occurred_at=started_at,
+                event_id=event_id,
+            )
+        environment = build_hook_environment(self.database, event_id, resource)
+        result = run_hook(executable, "recycle", environment)
+        final_state = self._recycle_result_state(result.exit_code)
+        finished_at = self._timestamp()
+        with self.database.write() as connection:
+            if not self.database.update_resource(
+                connection,
+                resource["id"],
+                state=final_state,
+                health="red" if final_state == "dead" else None,
+                updated_at=finished_at,
+                expected_state="recycling",
+            ):
+                raise StateConflict(f"resource changed during recycle: {resource['id']}")
+            self.database.add_event(
+                connection,
+                event_type="recycle_finished",
+                resource_id=resource["id"],
+                result=str(result.exit_code),
+                details={
+                    "exit_code": result.exit_code,
+                    "stdout": result.stdout,
+                    "stderr": result.stderr,
+                    "resource_state": final_state,
+                },
+                occurred_at=finished_at,
+            )
+        if result.exit_code != 0:
+            raise HookFailed(
+                f"recycle hook failed for {resource['id']} with exit code {result.exit_code}"
+            )
+        refreshed = self.database.list_resources(resource_id=resource["id"])[0]
+        checked = self._check_one(refreshed, allowed_states={"recycling"})
+        return {
+            "resource_id": resource["id"],
+            "resource_state": checked["resource_state"],
+            "recycle_exit_code": result.exit_code,
+            "check_exit_code": checked["exit_code"],
+        }
+
+    @staticmethod
+    def _check_result_state(exit_code: int) -> tuple[str, str]:
+        if exit_code == 0:
+            return "ready", "green"
+        if exit_code == 20:
+            return "dead", "red"
+        return "dirty", "yellow"
+
+    @staticmethod
+    def _recycle_result_state(exit_code: int) -> str:
+        if exit_code == 0:
+            return "recycling"
+        if exit_code == 20:
+            return "dead"
+        return "dirty"
 
     def _lease_once(
         self, class_name: str, ttl_seconds: int | None, purpose: str | None
