@@ -1,0 +1,124 @@
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from pool_cli.database import Database
+from pool_cli.errors import StateConflict
+from pool_cli.models import ClassConfig, PoolConfig, ResourceConfig
+
+
+@pytest.fixture
+def pool_config(tmp_path: Path) -> PoolConfig:
+    return PoolConfig(
+        source=tmp_path / "pool.yaml",
+        classes={
+            "vm": ClassConfig(
+                name="vm",
+                default_ttl_seconds=900,
+                hooks={"check": "/tmp/check-vm", "recycle": "recycle-vm"},
+            ),
+            "rig": ClassConfig(name="rig", default_ttl_seconds=300),
+        },
+        resources=(
+            ResourceConfig("vm-02", "vm", {"host": "127.0.0.1", "port": 2223}),
+            ResourceConfig("rig-01", "rig", {"device": "/tmp/test-rig"}),
+            ResourceConfig("vm-01", "vm", {"host": "127.0.0.1", "port": 2222}),
+        ),
+    )
+
+
+def test_initialize_records_inventory_and_events(tmp_path: Path, pool_config: PoolConfig) -> None:
+    db = Database(tmp_path / "nested" / "pool.sqlite")
+
+    db.initialize(pool_config)
+
+    rows = db.status()
+    assert [row["resource_id"] for row in rows] == ["rig-01", "vm-01", "vm-02"]
+    assert rows[1] == {
+        "resource_id": "vm-01",
+        "resource_class": "vm",
+        "state": "ready",
+        "health": "unknown",
+        "lease_id": None,
+        "expires_at": None,
+        "metadata": {"host": "127.0.0.1", "port": 2222},
+    }
+    assert [event["event_type"] for event in db.history()] == [
+        "resource_added",
+        "resource_added",
+        "resource_added",
+    ]
+    assert [event["resource_id"] for event in db.history()] == [
+        "vm-02",
+        "rig-01",
+        "vm-01",
+    ]
+
+
+def test_status_filters_by_class(tmp_path: Path, pool_config: PoolConfig) -> None:
+    db = Database(tmp_path / "pool.sqlite")
+    db.initialize(pool_config)
+
+    assert [row["resource_id"] for row in db.status("vm")] == ["vm-01", "vm-02"]
+
+
+def test_history_filters_by_resource_and_lease(tmp_path: Path, pool_config: PoolConfig) -> None:
+    db = Database(tmp_path / "pool.sqlite")
+    db.initialize(pool_config)
+    with db.write() as connection:
+        db.add_event(
+            connection,
+            event_type="test_event",
+            resource_id="vm-01",
+            lease_id="lease-test",
+            holder={"uuid": "holder-test"},
+            result="ok",
+            note="recorded",
+            artifact="/tmp/test-artifact",
+            details={"answer": 42},
+        )
+
+    resource_events = db.history(resource_id="vm-01")
+    lease_events = db.history(lease_id="lease-test")
+    assert [event["event_type"] for event in resource_events] == [
+        "resource_added",
+        "test_event",
+    ]
+    assert lease_events == [resource_events[-1]]
+    assert lease_events[0]["holder"] == {"uuid": "holder-test"}
+    assert lease_events[0]["details"] == {"answer": 42}
+
+
+def test_initialize_rejects_database_with_inventory(
+    tmp_path: Path, pool_config: PoolConfig
+) -> None:
+    db = Database(tmp_path / "pool.sqlite")
+    db.initialize(pool_config)
+
+    with pytest.raises(StateConflict, match="already initialized"):
+        db.initialize(pool_config)
+
+
+def test_connections_enable_foreign_keys_wal_and_busy_timeout(
+    tmp_path: Path, pool_config: PoolConfig
+) -> None:
+    db = Database(tmp_path / "pool.sqlite")
+    db.initialize(pool_config)
+
+    with sqlite3.connect(db.path) as connection:
+        assert connection.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    with db.connect() as connection:
+        assert connection.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+        assert connection.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
+
+
+def test_write_rolls_back_on_error(tmp_path: Path, pool_config: PoolConfig) -> None:
+    db = Database(tmp_path / "pool.sqlite")
+    db.initialize(pool_config)
+
+    with pytest.raises(RuntimeError, match="abort"), db.write() as connection:
+        connection.execute("UPDATE resources SET state = 'dirty' WHERE id = 'vm-01'")
+        raise RuntimeError("abort")
+
+    assert db.status("vm")[0]["state"] == "ready"

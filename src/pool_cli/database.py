@@ -1,0 +1,290 @@
+"""SQLite persistence and transaction boundaries."""
+
+import json
+import secrets
+import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from pool_cli.errors import StateConflict
+from pool_cli.models import PoolConfig
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS classes (
+    name TEXT PRIMARY KEY,
+    default_ttl_seconds INTEGER NOT NULL CHECK (default_ttl_seconds > 0),
+    stale_policy TEXT NOT NULL CHECK (stale_policy IN ('dirty')),
+    direct_ready_on_clean_release INTEGER NOT NULL CHECK (direct_ready_on_clean_release IN (0, 1))
+);
+CREATE TABLE IF NOT EXISTS class_hooks (
+    class_name TEXT NOT NULL REFERENCES classes(name) ON DELETE CASCADE,
+    phase TEXT NOT NULL,
+    executable TEXT NOT NULL,
+    PRIMARY KEY (class_name, phase)
+);
+CREATE TABLE IF NOT EXISTS resources (
+    id TEXT PRIMARY KEY,
+    class_name TEXT NOT NULL REFERENCES classes(name),
+    state TEXT NOT NULL CHECK (state IN (
+        'ready', 'leased', 'dirty', 'checking', 'recycling', 'dead', 'disabled'
+    )),
+    health TEXT NOT NULL DEFAULT 'unknown',
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS resources_class_state ON resources(class_name, state, id);
+CREATE TABLE IF NOT EXISTS resource_metadata (
+    resource_id TEXT NOT NULL REFERENCES resources(id) ON DELETE CASCADE,
+    key TEXT NOT NULL,
+    value_json TEXT NOT NULL,
+    PRIMARY KEY (resource_id, key)
+);
+CREATE TABLE IF NOT EXISTS leases (
+    id TEXT PRIMARY KEY,
+    resource_id TEXT NOT NULL REFERENCES resources(id),
+    holder_json TEXT NOT NULL,
+    acquired_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    ttl_seconds INTEGER NOT NULL CHECK (ttl_seconds > 0),
+    purpose TEXT,
+    command TEXT,
+    state TEXT NOT NULL CHECK (state IN ('active', 'released', 'expired', 'reclaimed', 'lost')),
+    result TEXT,
+    artifact TEXT,
+    note TEXT,
+    updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS leases_one_active_resource
+    ON leases(resource_id) WHERE state = 'active';
+CREATE INDEX IF NOT EXISTS leases_state_expiry ON leases(state, expires_at);
+CREATE TABLE IF NOT EXISTS events (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE,
+    occurred_at TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    resource_id TEXT REFERENCES resources(id),
+    lease_id TEXT,
+    holder_json TEXT,
+    result TEXT,
+    note TEXT,
+    artifact TEXT,
+    details_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS events_resource ON events(resource_id, sequence);
+CREATE INDEX IF NOT EXISTS events_lease ON events(lease_id, sequence);
+"""
+
+
+class Database:
+    """Own all SQL and expose explicit read/write operations."""
+
+    def __init__(self, path: Path | str) -> None:
+        self.path = Path(path).expanduser().resolve()
+
+    def connect(self) -> sqlite3.Connection:
+        connection = sqlite3.connect(self.path, timeout=5.0)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute("PRAGMA busy_timeout = 5000")
+        connection.execute("PRAGMA journal_mode = WAL")
+        return connection
+
+    @contextmanager
+    def write(self) -> Iterator[sqlite3.Connection]:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        connection = self.connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            yield connection
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    def initialize(self, config: PoolConfig) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        connection = self.connect()
+        try:
+            connection.executescript(_SCHEMA)
+            connection.commit()
+        finally:
+            connection.close()
+
+        with self.write() as connection:
+            count = connection.execute("SELECT COUNT(*) FROM resources").fetchone()[0]
+            if count:
+                raise StateConflict(f"pool database already initialized: {self.path}")
+            for class_config in config.classes.values():
+                connection.execute(
+                    """
+                    INSERT INTO classes (
+                        name, default_ttl_seconds, stale_policy,
+                        direct_ready_on_clean_release
+                    ) VALUES (?, ?, ?, ?)
+                    """,
+                    (
+                        class_config.name,
+                        class_config.default_ttl_seconds,
+                        class_config.stale_policy,
+                        int(class_config.direct_ready_on_clean_release),
+                    ),
+                )
+                connection.executemany(
+                    "INSERT INTO class_hooks (class_name, phase, executable) VALUES (?, ?, ?)",
+                    [
+                        (class_config.name, phase, executable)
+                        for phase, executable in class_config.hooks.items()
+                    ],
+                )
+            for resource in config.resources:
+                timestamp = utc_now()
+                connection.execute(
+                    """
+                    INSERT INTO resources (id, class_name, state, health, updated_at)
+                    VALUES (?, ?, 'ready', 'unknown', ?)
+                    """,
+                    (resource.id, resource.class_name, timestamp),
+                )
+                connection.executemany(
+                    """
+                    INSERT INTO resource_metadata (resource_id, key, value_json)
+                    VALUES (?, ?, ?)
+                    """,
+                    [
+                        (resource.id, key, json.dumps(value, separators=(",", ":")))
+                        for key, value in resource.metadata.items()
+                    ],
+                )
+                self.add_event(
+                    connection,
+                    event_type="resource_added",
+                    resource_id=resource.id,
+                    details={"class": resource.class_name, "metadata": resource.metadata},
+                    occurred_at=timestamp,
+                )
+
+    def status(self, class_name: str | None = None) -> list[dict[str, Any]]:
+        query = """
+            SELECT r.id AS resource_id, r.class_name AS resource_class,
+                   r.state, r.health, l.id AS lease_id, l.expires_at
+            FROM resources AS r
+            LEFT JOIN leases AS l
+              ON l.resource_id = r.id AND l.state = 'active'
+        """
+        parameters: tuple[object, ...] = ()
+        if class_name is not None:
+            query += " WHERE r.class_name = ?"
+            parameters = (class_name,)
+        query += " ORDER BY r.id"
+        with self.connect() as connection:
+            rows = connection.execute(query, parameters).fetchall()
+            return [self._status_row(connection, row) for row in rows]
+
+    def history(
+        self, resource_id: str | None = None, lease_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        parameters: list[str] = []
+        if resource_id is not None:
+            clauses.append("resource_id = ?")
+            parameters.append(resource_id)
+        if lease_id is not None:
+            clauses.append("lease_id = ?")
+            parameters.append(lease_id)
+        query = "SELECT * FROM events"
+        if clauses:
+            query += " WHERE " + " AND ".join(clauses)
+        query += " ORDER BY sequence"
+        with self.connect() as connection:
+            rows = connection.execute(query, parameters).fetchall()
+        return [self._event_row(row) for row in rows]
+
+    def add_event(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        event_type: str,
+        resource_id: str | None = None,
+        lease_id: str | None = None,
+        holder: dict[str, object] | None = None,
+        result: str | None = None,
+        note: str | None = None,
+        artifact: str | None = None,
+        details: dict[str, object] | None = None,
+        occurred_at: str | None = None,
+        event_id: str | None = None,
+    ) -> str:
+        timestamp = occurred_at or utc_now()
+        identifier = event_id or make_id("event", timestamp)
+        connection.execute(
+            """
+            INSERT INTO events (
+                id, occurred_at, event_type, resource_id, lease_id, holder_json,
+                result, note, artifact, details_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                identifier,
+                timestamp,
+                event_type,
+                resource_id,
+                lease_id,
+                _json_or_none(holder),
+                result,
+                note,
+                artifact,
+                json.dumps(details or {}, separators=(",", ":"), sort_keys=True),
+            ),
+        )
+        return identifier
+
+    @staticmethod
+    def _status_row(connection: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+        metadata_rows = connection.execute(
+            "SELECT key, value_json FROM resource_metadata WHERE resource_id = ? ORDER BY key",
+            (row["resource_id"],),
+        ).fetchall()
+        return {
+            "resource_id": row["resource_id"],
+            "resource_class": row["resource_class"],
+            "state": row["state"],
+            "health": row["health"],
+            "lease_id": row["lease_id"],
+            "expires_at": row["expires_at"],
+            "metadata": {item["key"]: json.loads(item["value_json"]) for item in metadata_rows},
+        }
+
+    @staticmethod
+    def _event_row(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "event_id": row["id"],
+            "timestamp": row["occurred_at"],
+            "event_type": row["event_type"],
+            "resource_id": row["resource_id"],
+            "lease_id": row["lease_id"],
+            "holder": json.loads(row["holder_json"]) if row["holder_json"] else None,
+            "result": row["result"],
+            "note": row["note"],
+            "artifact": row["artifact"],
+            "details": json.loads(row["details_json"]),
+        }
+
+
+def utc_now() -> str:
+    return datetime.now(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+def make_id(prefix: str, timestamp: str | None = None) -> str:
+    value = timestamp or utc_now()
+    date = value[:10].replace("-", "")
+    return f"{prefix}-{date}-{secrets.token_hex(4)}"
+
+
+def _json_or_none(value: dict[str, object] | None) -> str | None:
+    if value is None:
+        return None
+    return json.dumps(value, separators=(",", ":"), sort_keys=True)
