@@ -427,15 +427,14 @@ class PoolService:
         final_state, health = self._check_result_state(result.exit_code)
         finished_at = self._timestamp()
         with self.database.write() as connection:
-            if not self.database.update_resource(
+            state_updated = self.database.update_resource(
                 connection,
                 resource["id"],
                 state=final_state,
                 health=health,
                 updated_at=finished_at,
                 expected_state="checking",
-            ):
-                raise StateConflict(f"resource changed during check: {resource['id']}")
+            )
             self.database.add_event(
                 connection,
                 event_type="health_check_finished",
@@ -446,9 +445,12 @@ class PoolService:
                     "stdout": result.stdout,
                     "stderr": result.stderr,
                     "resource_state": final_state,
+                    "state_updated": state_updated,
                 },
                 occurred_at=finished_at,
             )
+        if not state_updated:
+            raise StateConflict(f"resource changed during check: {resource['id']}")
         if result.exit_code != 0:
             raise HookFailed(
                 f"check hook failed for {resource['id']} with exit code {result.exit_code}"
@@ -493,15 +495,14 @@ class PoolService:
         final_state = self._recycle_result_state(result.exit_code)
         finished_at = self._timestamp()
         with self.database.write() as connection:
-            if not self.database.update_resource(
+            state_updated = self.database.update_resource(
                 connection,
                 resource["id"],
                 state=final_state,
                 health="red" if final_state == "dead" else None,
                 updated_at=finished_at,
                 expected_state="recycling",
-            ):
-                raise StateConflict(f"resource changed during recycle: {resource['id']}")
+            )
             self.database.add_event(
                 connection,
                 event_type="recycle_finished",
@@ -512,9 +513,12 @@ class PoolService:
                     "stdout": result.stdout,
                     "stderr": result.stderr,
                     "resource_state": final_state,
+                    "state_updated": state_updated,
                 },
                 occurred_at=finished_at,
             )
+        if not state_updated:
+            raise StateConflict(f"resource changed during recycle: {resource['id']}")
         if result.exit_code != 0:
             raise HookFailed(
                 f"recycle hook failed for {resource['id']} with exit code {result.exit_code}"

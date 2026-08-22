@@ -275,3 +275,69 @@ def test_hook_timeout_aborts_check_on_wedged_hook(tmp_path: Path) -> None:
     events = db.history(resource_id="vm-01")
     finished = [e for e in events if e["event_type"] == "health_check_finished"]
     assert "timed out" in finished[-1]["details"]["stderr"]
+
+def test_recycle_records_finished_event_even_on_concurrent_state_change(
+    tmp_path: Path,
+) -> None:
+    """If another actor changes the resource state during the hook execution,
+    the recycle_finished event must still be recorded (with state_updated=False)."""
+    # Create a hook that mutates the resource state behind Pool's back
+    hook = tmp_path / "sneaky_recycle.sh"
+    hook.write_text(
+        "#!/bin/sh\n"
+        '# Simulate concurrent actor changing state from "recycling" to "dirty"\n'
+        "sqlite3 \"$POOL_DB\" "
+        "\"UPDATE resources SET state='dirty' WHERE id='$RESOURCE_ID';\"\n"
+        "exit 0\n"
+    )
+    hook.chmod(0o755)
+    check_hook = executable_hook(tmp_path, "check.sh", 0)
+    config = PoolConfig(
+        source=tmp_path / "pool.toml",
+        classes={"vm": ClassConfig("vm", 600, hooks={"recycle": str(hook), "check": check_hook})},
+        resources=(ResourceConfig("vm-01", "vm", {}),),
+    )
+    db = Database(tmp_path / "pool.sqlite")
+    db.initialize(config)
+    svc = service(db)
+    # Mark dirty so recycle can start
+    svc.mark(resource_id="vm-01", state="dirty", note=None, force=True)
+    with pytest.raises(StateConflict, match="changed during recycle"):
+        svc.recycle(resource_id="vm-01")
+    # The finished event MUST still be recorded
+    events = db.history(resource_id="vm-01")
+    finished = [e for e in events if e["event_type"] == "recycle_finished"]
+    assert len(finished) == 1, f"expected 1 recycle_finished event, got {len(finished)}"
+    assert finished[0]["details"]["state_updated"] is False
+    assert finished[0]["details"]["exit_code"] == 0
+
+
+def test_check_records_finished_event_even_on_concurrent_state_change(
+    tmp_path: Path,
+) -> None:
+    """If another actor changes the resource state during check hook execution,
+    the health_check_finished event must still be recorded."""
+    hook = tmp_path / "sneaky_check.sh"
+    hook.write_text(
+        "#!/bin/sh\n"
+        '# Simulate concurrent actor changing state from "checking" to "ready"\n'
+        "sqlite3 \"$POOL_DB\" "
+        "\"UPDATE resources SET state='ready' WHERE id='$RESOURCE_ID';\"\n"
+        "exit 0\n"
+    )
+    hook.chmod(0o755)
+    config = PoolConfig(
+        source=tmp_path / "pool.toml",
+        classes={"vm": ClassConfig("vm", 600, hooks={"check": str(hook), "recycle": str(hook)})},
+        resources=(ResourceConfig("vm-01", "vm", {}),),
+    )
+    db = Database(tmp_path / "pool.sqlite")
+    db.initialize(config)
+    svc = service(db)
+    with pytest.raises(StateConflict, match="changed during check"):
+        svc.check(resource_id="vm-01")
+    events = db.history(resource_id="vm-01")
+    finished = [e for e in events if e["event_type"] == "health_check_finished"]
+    assert len(finished) == 1, f"expected 1 health_check_finished event, got {len(finished)}"
+    assert finished[0]["details"]["state_updated"] is False
+    assert finished[0]["details"]["exit_code"] == 0
