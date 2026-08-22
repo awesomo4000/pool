@@ -60,7 +60,7 @@ def test_enrich_purpose_parses_json_object() -> None:
 
 
 def test_enrich_purpose_parses_json_array() -> None:
-    result = enrich_purpose('[1, 2, 3]')
+    result = enrich_purpose("[1, 2, 3]")
     assert result == [1, 2, 3]
 
 

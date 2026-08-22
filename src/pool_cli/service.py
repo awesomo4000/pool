@@ -341,7 +341,10 @@ class PoolService:
             if resources[0]["state"] != "dirty":
                 raise StateConflict(f"resource must be dirty to recycle: {resource_id}")
         return self._run_hook_batch(
-            resources, self._recycle_one, "recycle", on_progress=on_progress,
+            resources,
+            self._recycle_one,
+            "recycle",
+            on_progress=on_progress,
         )
 
     @staticmethod

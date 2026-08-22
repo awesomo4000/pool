@@ -281,7 +281,10 @@ def recycle_command(
         raise click.UsageError("--class recycling requires --dirty")
     progress = None if json_output else _hook_progress
     results = PoolService(Database(database_path)).recycle(
-        resource_id=resource_id, class_name=class_name, dirty=dirty, on_progress=progress,
+        resource_id=resource_id,
+        class_name=class_name,
+        dirty=dirty,
+        on_progress=progress,
     )
     _emit(results, json_output, f"Recycled {len(results)} resources")
 
@@ -366,10 +369,10 @@ def _table(headers: tuple[str, ...], rows: list[tuple[object, ...]]) -> str:
     return "\n".join([format_row(headers), *(format_row(row) for row in text_rows)])
 
 
-
 def _hook_progress(resource_id: str, index: int, total: int) -> None:
     """Write per-resource progress to stderr so stdout stays machine-clean."""
     click.echo(f"  [{index}/{total}] {resource_id}", err=True)
+
 
 def _ttl_remaining_seconds(expires_at: str) -> int:
     """Return seconds until expiry, floored at zero."""
