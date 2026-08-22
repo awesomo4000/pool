@@ -271,10 +271,12 @@ def test_hook_timeout_terminates_descendant_processes(tmp_path: Path) -> None:
                 "import os",
                 "import signal",
                 "import psutil",
+                "import time",
                 "from pathlib import Path",
                 f"ready = Path({str(ready)!r})",
                 f"stopped = Path({str(stopped)!r})",
                 "def stop(_signum, _frame):",
+                "    time.sleep(2)",
                 "    stopped.write_text('stopped')",
                 "    raise SystemExit",
                 "signal.signal(signal.SIGTERM, stop)",
@@ -285,16 +287,19 @@ def test_hook_timeout_terminates_descendant_processes(tmp_path: Path) -> None:
     )
     hook = tmp_path / "parent.sh"
     hook.write_text(f"#!/bin/sh\n{shlex.quote(sys.executable)} {shlex.quote(str(child))}\n")
+    started_at = time.monotonic()
     hook.chmod(0o755)
 
     try:
         result = run_hook(str(hook), "check", os.environ.copy(), timeout=1)
+        elapsed = time.monotonic() - started_at
         for _ in range(50):
             if stopped.exists():
                 break
             time.sleep(0.01)
         assert result.exit_code == 2
         assert stopped.read_text() == "stopped"
+        assert elapsed < 5
     finally:
         if ready.exists():
             pid, create_time = ready.read_text().split(":", 1)

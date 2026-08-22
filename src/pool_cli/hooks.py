@@ -16,7 +16,7 @@ _RESERVED = frozenset(
     {"POOL_DB", "POOL_EVENT_ID", "RESOURCE_ID", "RESOURCE_CLASS", "RESOURCE_STATE"}
 )
 
-_HOOK_TERMINATION_GRACE_SECONDS = 1.0
+_HOOK_TERMINATION_GRACE_SECONDS = 5.0
 
 
 def build_hook_environment(
@@ -80,6 +80,7 @@ def _terminate_process_group(process: subprocess.Popen[str]) -> None:
 
     deadline = time.monotonic() + _HOOK_TERMINATION_GRACE_SECONDS
     while time.monotonic() < deadline:
+        process.poll()
         try:
             os.killpg(process.pid, 0)
         except ProcessLookupError:
