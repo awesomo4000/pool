@@ -150,6 +150,46 @@ export POOL_DB="$PWD/.pool/pool.sqlite"
 pool init
 ```
 
+## UPGRADING AN EXISTING POOL
+
+This release changes two previously implicit operations into explicit operator
+actions:
+
+- Installing a newer CLI does not migrate an existing database unless that
+  database has opted into automatic migration.
+- Editing `pool.toml` does not change an initialized pool until the configuration
+  is applied.
+
+For the default paths, upgrade and synchronize an existing pool with:
+
+```sh
+pool db version
+pool db upgrade
+pool config show
+pool config diff
+pool config apply --dry-run
+pool config apply
+```
+
+`pool db version` never migrates or creates a database. If a normal command finds
+an older schema while automatic migration is disabled, it stops before doing any
+work and prints the exact `pool db upgrade --db FILE` command to run.
+
+Review the configuration plan before applying it. Removed resources are retained
+as `disabled` so their leases and history remain available. Reintroduced resources
+become `dirty` and require recovery before leasing. Removing, changing the class
+of, or reintroducing an actively leased resource is a conflict; the complete
+configuration transaction is rolled back.
+
+To opt one database into automatic migrations for future CLI upgrades:
+
+```sh
+pool config set auto-migrate true
+```
+
+This setting affects schema migrations only. TOML inventory changes always require
+an explicit `pool config apply`.
+
 ## BASIC USE
 
 Inspect the pool:
