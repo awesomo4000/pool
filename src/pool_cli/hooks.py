@@ -2,7 +2,10 @@
 
 import os
 import re
+import signal
 import subprocess
+import time
+from contextlib import suppress
 from typing import Any
 
 from pool_cli.database import Database
@@ -12,6 +15,8 @@ _SAFE_VARIABLE = re.compile(r"^[A-Z_][A-Z0-9_]*$")
 _RESERVED = frozenset(
     {"POOL_DB", "POOL_EVENT_ID", "RESOURCE_ID", "RESOURCE_CLASS", "RESOURCE_STATE"}
 )
+
+_HOOK_TERMINATION_GRACE_SECONDS = 1.0
 
 
 def build_hook_environment(
@@ -48,27 +53,43 @@ def run_hook(
     timeout: int | None = None,
 ) -> HookResult:
     try:
-        completed = subprocess.run(
+        process = subprocess.Popen(
             [executable, "--phase", phase],
             env=environment,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            check=False,
-            timeout=timeout,
+            start_new_session=True,
         )
-    except subprocess.TimeoutExpired as exc:
-        raw = exc.stdout
-        captured = (
-            raw.decode(errors="replace") if isinstance(raw, bytes) else raw or ""
-        )
-        return HookResult(
-            exit_code=2,
-            stdout=captured,
-            stderr=f"hook timed out after {timeout}s",
-        )
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _terminate_process_group(process)
+            stdout, stderr = process.communicate()
+            timeout_message = f"hook timed out after {timeout}s"
+            stderr = f"{stderr.rstrip()}\n{timeout_message}" if stderr else timeout_message
+            return HookResult(exit_code=2, stdout=stdout, stderr=stderr)
     except OSError as exc:
         return HookResult(exit_code=2, stdout="", stderr=str(exc))
-    return HookResult(completed.returncode, completed.stdout, completed.stderr)
+    return HookResult(process.returncode, stdout, stderr)
+
+
+def _terminate_process_group(process: subprocess.Popen[str]) -> None:
+    with suppress(ProcessLookupError):
+        os.killpg(process.pid, signal.SIGTERM)
+
+    deadline = time.monotonic() + _HOOK_TERMINATION_GRACE_SECONDS
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(process.pid, 0)
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            pass
+        time.sleep(0.01)
+
+    with suppress(ProcessLookupError, PermissionError):
+        os.killpg(process.pid, signal.SIGKILL)
 
 
 def _environment_value(value: object) -> str:

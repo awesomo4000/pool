@@ -1,4 +1,9 @@
 import os
+import shlex
+import signal
+import sys
+import time
+from contextlib import suppress
 from pathlib import Path
 
 import pytest
@@ -23,6 +28,26 @@ printf 'host=%s\\n' "$HOST"
 printf 'stderr-line\\n' >&2
 exit {exit_code}
 """
+    )
+    hook.chmod(0o755)
+    return str(hook)
+
+
+def state_mutating_hook(tmp_path: Path, name: str, state: str) -> str:
+    hook = tmp_path / name
+    hook.write_text(
+        "\n".join(
+            [
+                f"#!{sys.executable}",
+                "import os",
+                "import sqlite3",
+                'with sqlite3.connect(os.environ["POOL_DB"]) as connection:',
+                "    connection.execute(",
+                '        "UPDATE resources SET state = ? WHERE id = ?",',
+                f"        ({state!r}, os.environ['RESOURCE_ID']),",
+                "    )",
+            ]
+        )
     )
     hook.chmod(0o755)
     return str(hook)
@@ -234,6 +259,45 @@ def test_hook_timeout_kills_slow_process_and_reports_timeout(tmp_path: Path) -> 
     assert "started" in result.stdout
 
 
+def test_hook_timeout_terminates_descendant_processes(tmp_path: Path) -> None:
+    ready = tmp_path / "child-ready"
+    stopped = tmp_path / "child-stopped"
+    child = tmp_path / "child.py"
+    child.write_text(
+        "\n".join(
+            [
+                "import os",
+                "import signal",
+                "from pathlib import Path",
+                f"ready = Path({str(ready)!r})",
+                f"stopped = Path({str(stopped)!r})",
+                "def stop(_signum, _frame):",
+                "    stopped.write_text('stopped')",
+                "    raise SystemExit",
+                "signal.signal(signal.SIGTERM, stop)",
+                "ready.write_text(str(os.getpid()))",
+                "signal.pause()",
+            ]
+        )
+    )
+    hook = tmp_path / "parent.sh"
+    hook.write_text(f"#!/bin/sh\n{shlex.quote(sys.executable)} {shlex.quote(str(child))}\n")
+    hook.chmod(0o755)
+
+    try:
+        result = run_hook(str(hook), "check", os.environ.copy(), timeout=1)
+        for _ in range(50):
+            if stopped.exists():
+                break
+            time.sleep(0.01)
+        assert result.exit_code == 2
+        assert stopped.read_text() == "stopped"
+    finally:
+        if ready.exists():
+            with suppress(ProcessLookupError):
+                os.kill(int(ready.read_text()), signal.SIGKILL)
+
+
 def test_hook_timeout_none_does_not_limit(tmp_path: Path) -> None:
     hook = tmp_path / "fast.sh"
     hook.write_text("#!/bin/sh\nexit 0\n")
@@ -258,10 +322,17 @@ def test_hook_timeout_aborts_check_on_wedged_hook(tmp_path: Path) -> None:
     slow_hook.chmod(0o755)
     config = PoolConfig(
         source=tmp_path / "pool.toml",
-        classes={"vm": ClassConfig("vm", 600, hook_timeout=1, hooks={
-            "check": str(slow_hook),
-            "recycle": str(slow_hook),
-        })},
+        classes={
+            "vm": ClassConfig(
+                "vm",
+                600,
+                hook_timeout=1,
+                hooks={
+                    "check": str(slow_hook),
+                    "recycle": str(slow_hook),
+                },
+            )
+        },
         resources=(ResourceConfig("vm-01", "vm", {"host": "127.0.0.1"}),),
     )
     db = Database(tmp_path / "pool.sqlite")
@@ -276,35 +347,23 @@ def test_hook_timeout_aborts_check_on_wedged_hook(tmp_path: Path) -> None:
     finished = [e for e in events if e["event_type"] == "health_check_finished"]
     assert "timed out" in finished[-1]["details"]["stderr"]
 
+
 def test_recycle_records_finished_event_even_on_concurrent_state_change(
     tmp_path: Path,
 ) -> None:
-    """If another actor changes the resource state during the hook execution,
-    the recycle_finished event must still be recorded (with state_updated=False)."""
-    # Create a hook that mutates the resource state behind Pool's back
-    hook = tmp_path / "sneaky_recycle.sh"
-    hook.write_text(
-        "#!/bin/sh\n"
-        '# Simulate concurrent actor changing state from "recycling" to "dirty"\n'
-        "sqlite3 \"$POOL_DB\" "
-        "\"UPDATE resources SET state='dirty' WHERE id='$RESOURCE_ID';\"\n"
-        "exit 0\n"
-    )
-    hook.chmod(0o755)
+    hook = state_mutating_hook(tmp_path, "recycle_state_change.py", "dirty")
     check_hook = executable_hook(tmp_path, "check.sh", 0)
     config = PoolConfig(
         source=tmp_path / "pool.toml",
-        classes={"vm": ClassConfig("vm", 600, hooks={"recycle": str(hook), "check": check_hook})},
+        classes={"vm": ClassConfig("vm", 600, hooks={"recycle": hook, "check": check_hook})},
         resources=(ResourceConfig("vm-01", "vm", {}),),
     )
     db = Database(tmp_path / "pool.sqlite")
     db.initialize(config)
     svc = service(db)
-    # Mark dirty so recycle can start
     svc.mark(resource_id="vm-01", state="dirty", note=None, force=True)
     with pytest.raises(StateConflict, match="changed during recycle"):
         svc.recycle(resource_id="vm-01")
-    # The finished event MUST still be recorded
     events = db.history(resource_id="vm-01")
     finished = [e for e in events if e["event_type"] == "recycle_finished"]
     assert len(finished) == 1, f"expected 1 recycle_finished event, got {len(finished)}"
@@ -315,20 +374,11 @@ def test_recycle_records_finished_event_even_on_concurrent_state_change(
 def test_check_records_finished_event_even_on_concurrent_state_change(
     tmp_path: Path,
 ) -> None:
-    """If another actor changes the resource state during check hook execution,
-    the health_check_finished event must still be recorded."""
-    hook = tmp_path / "sneaky_check.sh"
-    hook.write_text(
-        "#!/bin/sh\n"
-        '# Simulate concurrent actor changing state from "checking" to "ready"\n'
-        "sqlite3 \"$POOL_DB\" "
-        "\"UPDATE resources SET state='ready' WHERE id='$RESOURCE_ID';\"\n"
-        "exit 0\n"
-    )
-    hook.chmod(0o755)
+    """A concurrent state change still produces a completed check event."""
+    hook = state_mutating_hook(tmp_path, "check_state_change.py", "ready")
     config = PoolConfig(
         source=tmp_path / "pool.toml",
-        classes={"vm": ClassConfig("vm", 600, hooks={"check": str(hook), "recycle": str(hook)})},
+        classes={"vm": ClassConfig("vm", 600, hooks={"check": hook, "recycle": hook})},
         resources=(ResourceConfig("vm-01", "vm", {}),),
     )
     db = Database(tmp_path / "pool.sqlite")
