@@ -11,6 +11,7 @@ import pytest
 from click.testing import CliRunner
 
 from pool_cli.cli import main
+from tests.test_database import create_legacy_database
 
 
 @pytest.fixture
@@ -75,6 +76,7 @@ def test_help_lists_complete_command_set(runner: CliRunner) -> None:
         "check",
         "recycle",
         "mark",
+        "db",
         "history",
     ):
         assert command in result.output
@@ -513,3 +515,83 @@ def test_recycle_progress_reports_resources_on_stderr(runner: CliRunner, tmp_pat
     assert result.exit_code == 0, result.output
     # Progress goes to stderr; CliRunner mixes output but the format should be present
     assert "[1/1] vm-01" in result.output
+
+
+def test_db_version_reports_legacy_schema_without_migrating(
+    runner: CliRunner, tmp_path: Path
+) -> None:
+    database = tmp_path / "pool.sqlite"
+    create_legacy_database(database, auto_migrate=True)
+
+    result = runner.invoke(main, ["db", "version", "--db", str(database), "--json"])
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output) == {
+        "current_version": 1,
+        "required_version": 2,
+        "auto_migrate": True,
+    }
+    with sqlite3.connect(database) as connection:
+        assert "hook_timeout" not in {
+            row[1] for row in connection.execute("PRAGMA table_info(classes)")
+        }
+
+
+def test_db_upgrade_migrates_legacy_schema(runner: CliRunner, tmp_path: Path) -> None:
+    database = tmp_path / "pool.sqlite"
+    create_legacy_database(database)
+
+    result = runner.invoke(main, ["db", "upgrade", "--db", str(database), "--json"])
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output) == {
+        "from_version": 1,
+        "to_version": 2,
+        "migrated": True,
+        "auto_migrate": False,
+    }
+    assert runner.invoke(main, ["db", "version", "--db", str(database)]).exit_code == 0
+
+
+def test_db_upgrade_imports_auto_migrate_policy(
+    runner: CliRunner, tmp_path: Path
+) -> None:
+    config = write_config(tmp_path)
+    text = config.read_text()
+    config.write_text("[database]\nauto_migrate = true\n\n" + text)
+    database = tmp_path / "pool.sqlite"
+    create_legacy_database(database)
+
+    result = runner.invoke(
+        main,
+        [
+            "db",
+            "upgrade",
+            "--db",
+            str(database),
+            "--config",
+            str(config),
+            "--json",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["auto_migrate"] is True
+    assert json.loads(
+        runner.invoke(
+            main, ["db", "version", "--db", str(database), "--json"]
+        ).output
+    )["auto_migrate"] is True
+
+
+def test_schema_mismatch_error_names_manual_upgrade_command(
+    runner: CliRunner, tmp_path: Path
+) -> None:
+    database = tmp_path / "pool database.sqlite"
+    create_legacy_database(database)
+
+    result = runner.invoke(main, ["status", "--db", str(database)])
+
+    assert result.exit_code == 1
+    assert "automatic migration is disabled" in result.output
+    assert f"pool db upgrade --db '{database}'" in result.output

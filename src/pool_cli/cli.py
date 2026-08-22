@@ -71,6 +71,52 @@ def main() -> None:
     """Lease named resources from a local Unix pool."""
 
 
+@main.group("db")
+def database_group() -> None:
+    """Inspect and upgrade the pool database schema."""
+
+
+@database_group.command("version")
+@db_option
+@json_option
+def database_version_command(database_path: Path, json_output: bool) -> None:
+    """Report database and CLI schema versions without migrating."""
+    result = Database(database_path).schema_status()
+    message = (
+        f"Database schema {result['current_version']}; CLI requires "
+        f"{result['required_version']}; auto-migrate "
+        f"{str(result['auto_migrate']).lower()}"
+    )
+    _emit(result, json_output, message)
+
+
+@database_group.command("upgrade")
+@click.option(
+    "--config",
+    "config_path",
+    type=click.Path(path_type=Path, dir_okay=False, exists=True),
+    help="Import database migration policy from TOML after upgrading.",
+)
+@db_option
+@json_option
+def database_upgrade_command(
+    config_path: Path | None,
+    database_path: Path,
+    json_output: bool,
+) -> None:
+    """Explicitly upgrade the database to the latest schema."""
+    auto_migrate = (
+        load_config(config_path).database.auto_migrate if config_path is not None else None
+    )
+    result = Database(database_path).upgrade(auto_migrate=auto_migrate)
+    action = "Upgraded" if result["migrated"] else "Database already uses"
+    _emit(
+        result,
+        json_output,
+        f"{action} schema {result['to_version']} in {Path(database_path).expanduser().resolve()}",
+    )
+
+
 @main.command("init")
 @click.option(
     "--config",

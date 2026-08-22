@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from pool_cli.errors import StateConflict
+from pool_cli.errors import DatabaseVersionError, StateConflict
 from pool_cli.models import PoolConfig
 
 _SCHEMA_VERSION = 2
@@ -91,59 +91,157 @@ class Database:
     def __init__(self, path: Path | str) -> None:
         self.path = Path(path).expanduser().resolve()
 
-    def connect(self) -> sqlite3.Connection:
+    def _raw_connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.path, timeout=5.0)
         connection.row_factory = sqlite3.Row
         try:
             connection.execute("PRAGMA foreign_keys = ON")
             connection.execute("PRAGMA busy_timeout = 5000")
             connection.execute("PRAGMA journal_mode = WAL")
-            self._migrate(connection)
         except BaseException:
             connection.close()
             raise
         return connection
 
-    @staticmethod
-    def _migrate(connection: sqlite3.Connection) -> None:
-        has_classes = connection.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'classes'"
-        ).fetchone()
-        if has_classes is None:
-            return
-        version_row = connection.execute(
-            "SELECT value FROM pool_metadata WHERE key = 'schema_version'"
-        ).fetchone()
-        if version_row is not None and int(version_row[0]) >= _SCHEMA_VERSION:
-            return
+    def connect(self) -> sqlite3.Connection:
+        connection = self._raw_connect()
+        try:
+            current_version, auto_migrate = self._schema_state(connection)
+            if current_version is None:
+                return connection
+            if current_version > _SCHEMA_VERSION:
+                raise DatabaseVersionError(self.path, current_version, _SCHEMA_VERSION)
+            if current_version < _SCHEMA_VERSION:
+                if not auto_migrate:
+                    raise DatabaseVersionError(self.path, current_version, _SCHEMA_VERSION)
+                self._upgrade_connection(connection, current_version)
+        except BaseException:
+            connection.close()
+            raise
+        return connection
 
+    def schema_status(self) -> dict[str, int | bool]:
+        connection = self._raw_connect()
+        try:
+            current_version, auto_migrate = self._schema_state(connection)
+            if current_version is None:
+                raise StateConflict(f"pool database is not initialized: {self.path}")
+            return {
+                "current_version": current_version,
+                "required_version": _SCHEMA_VERSION,
+                "auto_migrate": auto_migrate,
+            }
+        finally:
+            connection.close()
+
+    def upgrade(self, *, auto_migrate: bool | None = None) -> dict[str, int | bool]:
+        connection = self._raw_connect()
+        try:
+            current_version, stored_auto_migrate = self._schema_state(connection)
+            if current_version is None:
+                raise StateConflict(f"pool database is not initialized: {self.path}")
+            if current_version > _SCHEMA_VERSION:
+                raise DatabaseVersionError(self.path, current_version, _SCHEMA_VERSION)
+            from_version = current_version
+            if current_version < _SCHEMA_VERSION or auto_migrate is not None:
+                self._upgrade_connection(
+                    connection,
+                    current_version,
+                    auto_migrate=auto_migrate,
+                )
+            effective_auto_migrate = (
+                stored_auto_migrate if auto_migrate is None else auto_migrate
+            )
+            return {
+                "from_version": from_version,
+                "to_version": _SCHEMA_VERSION,
+                "migrated": from_version < _SCHEMA_VERSION,
+                "auto_migrate": effective_auto_migrate,
+            }
+        finally:
+            connection.close()
+
+    def _schema_state(self, connection: sqlite3.Connection) -> tuple[int | None, bool]:
+        has_metadata = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'pool_metadata'"
+        ).fetchone()
+        if has_metadata is None:
+            return None, False
+        metadata = dict(
+            connection.execute(
+                """
+                SELECT key, value
+                FROM pool_metadata
+                WHERE key IN ('initialized', 'schema_version', 'database.auto_migrate')
+                """
+            )
+        )
+        version_value = metadata.get("schema_version")
+        if version_value is None:
+            current_version = 1 if metadata.get("initialized") == "1" else None
+        else:
+            try:
+                current_version = int(version_value)
+            except ValueError as exc:
+                raise StateConflict(
+                    f"database has invalid schema version {version_value!r}: {self.path}"
+                ) from exc
+        return current_version, metadata.get("database.auto_migrate") == "true"
+
+    def _upgrade_connection(
+        self,
+        connection: sqlite3.Connection,
+        current_version: int,
+        *,
+        auto_migrate: bool | None = None,
+    ) -> None:
         connection.execute("BEGIN IMMEDIATE")
         try:
-            version_row = connection.execute(
-                "SELECT value FROM pool_metadata WHERE key = 'schema_version'"
-            ).fetchone()
-            if version_row is None or int(version_row[0]) < _SCHEMA_VERSION:
-                columns = {row["name"] for row in connection.execute("PRAGMA table_info(classes)")}
-                if "hook_timeout" not in columns:
-                    connection.execute(
-                        """
-                        ALTER TABLE classes
-                        ADD COLUMN hook_timeout INTEGER NOT NULL DEFAULT 120
-                            CHECK (hook_timeout > 0)
-                        """
+            locked_version, _ = self._schema_state(connection)
+            if locked_version is None:
+                raise StateConflict(f"pool database is not initialized: {self.path}")
+            current_version = locked_version
+            while current_version < _SCHEMA_VERSION:
+                if current_version == 1:
+                    self._migrate_v1_to_v2(connection)
+                else:
+                    raise StateConflict(
+                        f"no migration from database schema version {current_version}"
                     )
+                current_version += 1
                 connection.execute(
                     """
                     INSERT INTO pool_metadata (key, value)
                     VALUES ('schema_version', ?)
                     ON CONFLICT(key) DO UPDATE SET value = excluded.value
                     """,
-                    (str(_SCHEMA_VERSION),),
+                    (str(current_version),),
+                )
+            if auto_migrate is not None:
+                connection.execute(
+                    """
+                    INSERT INTO pool_metadata (key, value)
+                    VALUES ('database.auto_migrate', ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                    """,
+                    (str(auto_migrate).lower(),),
                 )
             connection.commit()
         except BaseException:
             connection.rollback()
             raise
+
+    @staticmethod
+    def _migrate_v1_to_v2(connection: sqlite3.Connection) -> None:
+        columns = {row["name"] for row in connection.execute("PRAGMA table_info(classes)")}
+        if "hook_timeout" not in columns:
+            connection.execute(
+                """
+                ALTER TABLE classes
+                ADD COLUMN hook_timeout INTEGER NOT NULL DEFAULT 120
+                    CHECK (hook_timeout > 0)
+                """
+            )
 
     @contextmanager
     def write(self) -> Iterator[sqlite3.Connection]:
@@ -183,6 +281,7 @@ class Database:
                 "INSERT INTO pool_metadata (key, value) VALUES (?, ?)",
                 [
                     ("initialized", "1"),
+                    ("schema_version", str(_SCHEMA_VERSION)),
                     ("database.auto_migrate", str(config.database.auto_migrate).lower()),
                 ],
             )
