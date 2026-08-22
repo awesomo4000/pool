@@ -326,3 +326,22 @@ class = "vm"
     )
     with pytest.raises(ConfigurationError):
         load_config(config)
+
+
+@pytest.mark.parametrize("value", ["true", "false"])
+def test_hook_timeout_rejects_boolean(tmp_path: Path, value: str) -> None:
+    config = tmp_path / "pool.toml"
+    config.write_text(
+        f"""
+[classes.vm]
+default_ttl = "10m"
+hook_timeout = {value}
+
+[[resources]]
+id = "vm-01"
+class = "vm"
+"""
+    )
+
+    with pytest.raises(ConfigurationError, match="hook_timeout"):
+        load_config(config)

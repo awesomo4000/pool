@@ -25,6 +25,7 @@ _STARTER_CONFIG = """# pool resource inventory
 # default_ttl = "15m"
 # stale_policy = "dirty"
 # direct_ready_on_clean_release = false
+# hook_timeout = "2m"
 #
 # [classes.test-vm.hooks]
 # check = "../pool-hooks/check.sh"
@@ -136,10 +137,11 @@ def load_config(path: Path) -> PoolConfig:
                 f"class {name!r} direct_ready_on_clean_release must be a boolean"
             )
         hook_timeout_raw = options.get("hook_timeout", "2m")
-        if not isinstance(hook_timeout_raw, (str, int)):
+        if isinstance(hook_timeout_raw, bool) or not isinstance(hook_timeout_raw, (str, int)):
             raise ConfigurationError(f"class {name!r} hook_timeout must be a duration or integer")
         hook_timeout = (
-            int(hook_timeout_raw) if isinstance(hook_timeout_raw, int)
+            int(hook_timeout_raw)
+            if isinstance(hook_timeout_raw, int)
             else parse_duration(hook_timeout_raw)
         )
         if hook_timeout <= 0:

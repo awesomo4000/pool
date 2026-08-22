@@ -16,7 +16,7 @@ pool reap
 pool check RESOURCE_ID | --class CLASS | --all
 pool recycle RESOURCE_ID | --class CLASS --dirty
 pool mark RESOURCE_ID STATE --force [--note TEXT]
-pool history [RESOURCE_ID | --lease LEASE_ID] [--json]
+pool history [RESOURCE_ID] [--resource RESOURCE_ID] [--lease LEASE_ID] [--json]
 ```
 
 Every command that reads or changes pool state accepts `--db FILE`. Commands that report data accept `--json`.
@@ -61,6 +61,7 @@ The inventory is a TOML file. Classes define lease policy and hooks; resources p
 default_ttl = "15m"
 stale_policy = "dirty"
 direct_ready_on_clean_release = false
+hook_timeout = "2m"
 
 [classes.test-vm.hooks]
 check = "../pool-hooks/check.sh"
@@ -125,7 +126,7 @@ pool status
 Lease a resource and load its metadata into the current shell:
 
 ```sh
-eval "$(pool lease test-vm --purpose 'issue 1234 reproduction' --ttl 15m)"
+eval "$(pool lease test-vm --purpose 'routine maintenance' --ttl 15m)"
 ```
 
 The output includes `LEASE_ID`, `RESOURCE_ID`, `RESOURCE_CLASS`, `EXPIRES_AT`, `HOLDER_UUID`, `POOL_DB`, and shell-safe resource metadata. For the configuration above, `ssh_port` becomes `SSH_PORT`.
@@ -168,7 +169,7 @@ Create a new SQLite database and import an inventory. An initialized database is
 
 ### `pool status`
 
-Show resources, states, health, and active leases. Use `--class CLASS` to filter the table.
+Show resources, states, health, active leases, and remaining lease time. Use `--class CLASS` to filter the table.
 
 ### `pool lease`
 
@@ -176,7 +177,7 @@ Atomically select one ready resource from a class. Without `--wait`, the command
 
 Durations are positive integers followed by `s`, `m`, `h`, or `d`, such as `30s`, `15m`, `2h`, or `1d`.
 
-`--purpose TEXT` records what the holder intends to do with the resource.
+`--purpose TEXT` records what the holder intends to do with the resource. The original text is stored in SQLite. When the text is a JSON object or array, `--json` output decodes it into the corresponding structured value; other values remain strings.
 
 ### `pool renew`
 
@@ -214,9 +215,11 @@ Force a resource to `ready`, `dirty`, `dead`, or `disabled`. The required `--for
 
 ### `pool history`
 
-Show the append-only event history. Filter it by resource or lease, or export the complete history as JSON:
+Show the append-only event history. The positional resource ID and `--resource RESOURCE_ID` are equivalent. `--resource` and `--lease LEASE_ID` may be combined to require both values:
 
 ```sh
+pool history --resource test-vm-01
+pool history --resource test-vm-01 --lease "$LEASE_ID" --json
 pool history --json > "pool-history-$(date -u +%Y%m%dT%H%M%SZ).json"
 ```
 
@@ -240,6 +243,8 @@ RESOURCE_STATE
 ```
 
 Shell-safe metadata keys are also exported in uppercase. Hook stdout, stderr, and exit status are stored in the event history.
+
+Each class may set `hook_timeout` to a positive duration or integer number of seconds. The default is `2m`. A timeout terminates the complete hook process group, records the captured output, leaves the resource in the conservative failure state, and returns hook failure status.
 
 Hook exit status has these meanings:
 
