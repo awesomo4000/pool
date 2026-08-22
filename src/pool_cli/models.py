@@ -45,10 +45,16 @@ class ResourceConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class DatabaseConfig:
+    auto_migrate: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class PoolConfig:
     source: Path
     classes: dict[str, ClassConfig]
     resources: tuple[ResourceConfig, ...]
+    database: DatabaseConfig = field(default_factory=DatabaseConfig)
 
 
 @dataclass(frozen=True, slots=True)

@@ -179,7 +179,13 @@ class Database:
             ).fetchone()[0]
             if initialized:
                 raise StateConflict(f"pool database already initialized: {self.path}")
-            connection.execute("INSERT INTO pool_metadata (key, value) VALUES ('initialized', '1')")
+            connection.executemany(
+                "INSERT INTO pool_metadata (key, value) VALUES (?, ?)",
+                [
+                    ("initialized", "1"),
+                    ("database.auto_migrate", str(config.database.auto_migrate).lower()),
+                ],
+            )
             for class_config in config.classes.values():
                 connection.execute(
                     """

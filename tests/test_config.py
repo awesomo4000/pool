@@ -345,3 +345,59 @@ class = "vm"
 
     with pytest.raises(ConfigurationError, match="hook_timeout"):
         load_config(config)
+
+
+@pytest.mark.parametrize(("value", "expected"), [("true", True), ("false", False)])
+def test_database_auto_migrate_accepts_boolean(
+    tmp_path: Path, value: str, expected: bool
+) -> None:
+    config = tmp_path / "pool.toml"
+    config.write_text(
+        f"""
+[database]
+auto_migrate = {value}
+
+[classes.vm]
+
+[[resources]]
+id = "vm-01"
+class = "vm"
+"""
+    )
+
+    assert load_config(config).database.auto_migrate is expected
+
+
+def test_database_auto_migrate_defaults_false(tmp_path: Path) -> None:
+    config = tmp_path / "pool.toml"
+    config.write_text(
+        """
+[classes.vm]
+
+[[resources]]
+id = "vm-01"
+class = "vm"
+"""
+    )
+
+    assert load_config(config).database.auto_migrate is False
+
+
+@pytest.mark.parametrize("database", ['auto_migrate = "yes"', "extra = true"])
+def test_database_settings_reject_invalid_options(tmp_path: Path, database: str) -> None:
+    config = tmp_path / "pool.toml"
+    config.write_text(
+        f"""
+[database]
+{database}
+
+[classes.vm]
+
+[[resources]]
+id = "vm-01"
+class = "vm"
+"""
+    )
+
+    with pytest.raises(ConfigurationError, match="database"):
+        load_config(config)

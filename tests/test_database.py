@@ -5,7 +5,7 @@ import pytest
 
 from pool_cli.database import Database
 from pool_cli.errors import StateConflict
-from pool_cli.models import ClassConfig, PoolConfig, ResourceConfig
+from pool_cli.models import ClassConfig, DatabaseConfig, PoolConfig, ResourceConfig
 
 
 @pytest.fixture
@@ -55,6 +55,26 @@ def test_initialize_records_inventory_and_events(tmp_path: Path, pool_config: Po
         "vm-01",
     ]
 
+
+
+@pytest.mark.parametrize("auto_migrate", [False, True])
+def test_initialize_records_schema_and_migration_policy(
+    tmp_path: Path, pool_config: PoolConfig, auto_migrate: bool
+) -> None:
+    configured = PoolConfig(
+        source=pool_config.source,
+        classes=pool_config.classes,
+        resources=pool_config.resources,
+        database=DatabaseConfig(auto_migrate=auto_migrate),
+    )
+    db = Database(tmp_path / "pool.sqlite")
+
+    db.initialize(configured)
+
+    with sqlite3.connect(db.path) as connection:
+        metadata = dict(connection.execute("SELECT key, value FROM pool_metadata"))
+    assert metadata["schema_version"] == "2"
+    assert metadata["database.auto_migrate"] == str(auto_migrate).lower()
 
 def test_status_filters_by_class(tmp_path: Path, pool_config: PoolConfig) -> None:
     db = Database(tmp_path / "pool.sqlite")
