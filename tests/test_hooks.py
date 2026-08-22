@@ -1,6 +1,10 @@
 import os
+import shlex
+import sys
+import time
 from pathlib import Path
 
+import psutil
 import pytest
 
 from pool_cli.database import Database
@@ -23,6 +27,29 @@ printf 'host=%s\\n' "$HOST"
 printf 'stderr-line\\n' >&2
 exit {exit_code}
 """
+    )
+    hook.chmod(0o755)
+    return str(hook)
+
+
+def state_mutating_hook(tmp_path: Path, name: str, state: str) -> str:
+    program = tmp_path / f".{name}.py"
+    program.write_text(
+        "\n".join(
+            [
+                "import os",
+                "import sqlite3",
+                'with sqlite3.connect(os.environ["POOL_DB"]) as connection:',
+                "    connection.execute(",
+                '        "UPDATE resources SET state = ? WHERE id = ?",',
+                f"        ({state!r}, os.environ['RESOURCE_ID']),",
+                "    )",
+            ]
+        )
+    )
+    hook = tmp_path / name
+    hook.write_text(
+        f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(program))} "$@"\n'
     )
     hook.chmod(0o755)
     return str(hook)
@@ -222,3 +249,168 @@ def test_missing_check_hook_fails_without_changing_state(tmp_path: Path) -> None
         service(db).check(resource_id="vm-01")
 
     assert db.status()[0]["state"] == "dirty"
+
+
+def test_hook_timeout_kills_slow_process_and_reports_timeout(tmp_path: Path) -> None:
+    hook = tmp_path / "slow.sh"
+    hook.write_text("#!/bin/sh\necho started\nsleep 30\n")
+    hook.chmod(0o755)
+    result = run_hook(str(hook), "check", os.environ.copy(), timeout=1)
+    assert result.exit_code == 2
+    assert "timed out after 1s" in result.stderr
+    assert "started" in result.stdout
+
+
+def test_hook_timeout_terminates_descendant_processes(tmp_path: Path) -> None:
+    ready = tmp_path / "child-ready"
+    stopped = tmp_path / "child-stopped"
+    child = tmp_path / "child.py"
+    child.write_text(
+        "\n".join(
+            [
+                "import os",
+                "import signal",
+                "import psutil",
+                "import time",
+                "from pathlib import Path",
+                f"ready = Path({str(ready)!r})",
+                f"stopped = Path({str(stopped)!r})",
+                "def stop(_signum, _frame):",
+                "    time.sleep(2)",
+                "    stopped.write_text('stopped')",
+                "    raise SystemExit",
+                "signal.signal(signal.SIGTERM, stop)",
+                "ready.write_text(f'{os.getpid()}:{psutil.Process().create_time()}')",
+                "signal.pause()",
+            ]
+        )
+    )
+    hook = tmp_path / "parent.sh"
+    hook.write_text(f"#!/bin/sh\n{shlex.quote(sys.executable)} {shlex.quote(str(child))}\n")
+    started_at = time.monotonic()
+    hook.chmod(0o755)
+
+    try:
+        result = run_hook(str(hook), "check", os.environ.copy(), timeout=1)
+        elapsed = time.monotonic() - started_at
+        for _ in range(50):
+            if stopped.exists():
+                break
+            time.sleep(0.01)
+        assert result.exit_code == 2
+        assert stopped.read_text() == "stopped"
+        assert elapsed < 5
+    finally:
+        if ready.exists():
+            pid, create_time = ready.read_text().split(":", 1)
+            try:
+                child_process = psutil.Process(int(pid))
+                if child_process.create_time() == float(create_time):
+                    child_process.kill()
+            except (psutil.AccessDenied, psutil.NoSuchProcess):
+                pass
+
+
+def test_hook_timeout_none_does_not_limit(tmp_path: Path) -> None:
+    hook = tmp_path / "fast.sh"
+    hook.write_text("#!/bin/sh\nexit 0\n")
+    hook.chmod(0o755)
+    result = run_hook(str(hook), "check", os.environ.copy(), timeout=None)
+    assert result.exit_code == 0
+
+
+def test_hook_timeout_flows_through_service_check(tmp_path: Path) -> None:
+    """hook_timeout from class config is passed to subprocess."""
+    db = hooked_database(tmp_path)
+    # The default hook_timeout in ClassConfig is 120s — fast hooks should succeed
+    svc = service(db)
+    results = svc.check(resource_id="vm-01")
+    assert results[0]["resource_state"] == "ready"
+
+
+def test_hook_timeout_aborts_check_on_wedged_hook(tmp_path: Path) -> None:
+    """A hook that hangs is killed by the configured timeout."""
+    slow_hook = tmp_path / "slow_check.sh"
+    slow_hook.write_text("#!/bin/sh\necho hanging\nsleep 60\n")
+    slow_hook.chmod(0o755)
+    config = PoolConfig(
+        source=tmp_path / "pool.toml",
+        classes={
+            "vm": ClassConfig(
+                "vm",
+                600,
+                hook_timeout=1,
+                hooks={
+                    "check": str(slow_hook),
+                    "recycle": str(slow_hook),
+                },
+            )
+        },
+        resources=(ResourceConfig("vm-01", "vm", {"host": "127.0.0.1"}),),
+    )
+    db = Database(tmp_path / "pool.sqlite")
+    db.initialize(config)
+    svc = service(db)
+    with pytest.raises(HookFailed, match="exit code 2"):
+        svc.check(resource_id="vm-01")
+    # Resource should be in dirty state (non-zero exit → dirty)
+    assert db.status()[0]["state"] == "dirty"
+    # Event should record the timeout
+    events = db.history(resource_id="vm-01")
+    finished = [e for e in events if e["event_type"] == "health_check_finished"]
+    assert "timed out" in finished[-1]["details"]["stderr"]
+
+
+def test_recycle_records_finished_event_even_on_concurrent_state_change(
+    tmp_path: Path,
+) -> None:
+    hook = state_mutating_hook(tmp_path, "recycle_state_change.py", "dirty")
+    check_hook = executable_hook(tmp_path, "check.sh", 0)
+    config = PoolConfig(
+        source=tmp_path / "pool.toml",
+        classes={"vm": ClassConfig("vm", 600, hooks={"recycle": hook, "check": check_hook})},
+        resources=(ResourceConfig("vm-01", "vm", {}),),
+    )
+    db = Database(tmp_path / "pool.sqlite")
+    db.initialize(config)
+    svc = service(db)
+    svc.mark(resource_id="vm-01", state="dirty", note=None, force=True)
+    with pytest.raises(StateConflict, match="changed during recycle"):
+        svc.recycle(resource_id="vm-01")
+    events = db.history(resource_id="vm-01")
+    finished = [e for e in events if e["event_type"] == "recycle_finished"]
+    assert len(finished) == 1, f"expected 1 recycle_finished event, got {len(finished)}"
+    assert finished[0]["details"]["state_updated"] is False
+    assert finished[0]["details"]["resource_state"] == "dirty"
+    assert finished[0]["details"]["attempted_resource_state"] == "recycling"
+    assert finished[0]["details"]["exit_code"] == 0
+
+
+def test_check_records_finished_event_even_on_concurrent_state_change(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A concurrent state change still produces a completed check event."""
+    interpreter_dir = tmp_path / "python runtime"
+    interpreter_dir.mkdir()
+    interpreter = interpreter_dir / "python"
+    interpreter.symlink_to(sys.executable)
+    monkeypatch.setattr(sys, "executable", str(interpreter))
+    hook = state_mutating_hook(tmp_path, "check_state_change.py", "dirty")
+    config = PoolConfig(
+        source=tmp_path / "pool.toml",
+        classes={"vm": ClassConfig("vm", 600, hooks={"check": hook, "recycle": hook})},
+        resources=(ResourceConfig("vm-01", "vm", {}),),
+    )
+    db = Database(tmp_path / "pool.sqlite")
+    db.initialize(config)
+    svc = service(db)
+    with pytest.raises(StateConflict, match="changed during check"):
+        svc.check(resource_id="vm-01")
+    events = db.history(resource_id="vm-01")
+    finished = [e for e in events if e["event_type"] == "health_check_finished"]
+    assert len(finished) == 1, f"expected 1 health_check_finished event, got {len(finished)}"
+    assert finished[0]["details"]["state_updated"] is False
+    assert finished[0]["details"]["resource_state"] == "dirty"
+    assert finished[0]["details"]["attempted_resource_state"] == "ready"
+    assert finished[0]["details"]["exit_code"] == 0

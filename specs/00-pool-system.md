@@ -291,11 +291,10 @@ pool status --class qemu-netbsd603-i386
 
 Human output example:
 
-```text
-RESOURCE       CLASS                    STATE      LEASE                 EXPIRES      HEALTH
-bug08-vm-01    qemu-netbsd603-i386      ready      -                     -            green
-bug08-vm-02    qemu-netbsd603-i386      leased     lease-20260730-9f13   8m12s        green
-bug08-vm-03    qemu-netbsd603-i386      recycling  -                     -            booting
+RESOURCE       CLASS                    STATE      LEASE                 EXPIRES                TTL     HEALTH
+bug08-vm-01    qemu-netbsd603-i386      ready      -                     -                      -       green
+bug08-vm-02    qemu-netbsd603-i386      leased     lease-20260730-9f13   2026-07-30T12:30:00Z   8m12s   green
+bug08-vm-03    qemu-netbsd603-i386      recycling  -                     -                      -       booting
 ```
 
 ### `pool lease`
@@ -311,6 +310,9 @@ Behavior:
 - without `--wait`, fail if no matching ready resource exists;
 - with `--wait`, block until one is available or timeout expires;
 - lease acquisition must be atomic across concurrent callers.
+
+
+Purpose values are stored as text. JSON output decodes text containing an object or array into the corresponding structured value and leaves other values as strings.
 
 ### `pool renew`
 
@@ -386,7 +388,10 @@ Show lease and state transition history.
 ```sh
 pool history
 pool history RESOURCE_ID
+pool history --resource RESOURCE_ID
 pool history --lease LEASE_ID
+pool history --resource RESOURCE_ID --lease LEASE_ID
+
 ```
 
 ### `pool run`
@@ -417,6 +422,7 @@ Example:
 default_ttl = "15m"
 stale_policy = "dirty"
 direct_ready_on_clean_release = false
+hook_timeout = "2m"
 
 [classes.qemu-netbsd603-i386.hooks]
 check = "../pool-hooks/netbsd6/check.sh"
@@ -584,6 +590,8 @@ The MVP should implement `check` and `recycle` hooks. Other hooks may be optiona
 ### Hook execution contract
 
 Hooks are executable files. They may be shell scripts, Python scripts, compiled binaries, or any program the OS can execute.
+
+Each class may configure a positive `hook_timeout` duration or integer number of seconds. The default is two minutes. Hooks run in a separate process group; on timeout, `pool` terminates the complete group before recording the failed result.
 
 `pool` invokes hooks directly, not through shell string interpolation. Arguments should be fixed and boring:
 

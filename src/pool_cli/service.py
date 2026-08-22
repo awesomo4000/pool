@@ -303,6 +303,7 @@ class PoolService:
         resource_id: str | None = None,
         class_name: str | None = None,
         all_resources: bool = False,
+        on_progress: Callable[[str, int, int], None] | None = None,
     ) -> list[dict[str, Any]]:
         resources = self._select_resources(
             resource_id=resource_id,
@@ -314,6 +315,7 @@ class PoolService:
             resources,
             lambda resource: self._check_one(resource, allowed_states={resource["state"]}),
             "check",
+            on_progress=on_progress,
         )
 
     def recycle(
@@ -322,6 +324,7 @@ class PoolService:
         resource_id: str | None = None,
         class_name: str | None = None,
         dirty: bool = False,
+        on_progress: Callable[[str, int, int], None] | None = None,
     ) -> list[dict[str, Any]]:
         if (resource_id is None) == (class_name is None):
             raise ConfigurationError("select one resource or one class")
@@ -337,17 +340,27 @@ class PoolService:
                 raise NotFound(f"resource not found: {resource_id}")
             if resources[0]["state"] != "dirty":
                 raise StateConflict(f"resource must be dirty to recycle: {resource_id}")
-        return self._run_hook_batch(resources, self._recycle_one, "recycle")
+        return self._run_hook_batch(
+            resources,
+            self._recycle_one,
+            "recycle",
+            on_progress=on_progress,
+        )
 
     @staticmethod
     def _run_hook_batch(
         resources: list[dict[str, Any]],
         operation: Callable[[dict[str, Any]], dict[str, Any]],
         phase: str,
+        *,
+        on_progress: Callable[[str, int, int], None] | None = None,
     ) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
         failures: list[str] = []
-        for resource in resources:
+        total = len(resources)
+        for index, resource in enumerate(resources, 1):
+            if on_progress is not None:
+                on_progress(resource["id"], index, total)
             try:
                 results.append(operation(resource))
             except HookFailed as exc:
@@ -412,19 +425,23 @@ class PoolService:
                 event_id=event_id,
             )
         environment = build_hook_environment(self.database, event_id, resource)
-        result = run_hook(executable, "check", environment)
+        hook_timeout = resource["class"]["hook_timeout"]
+        result = run_hook(executable, "check", environment, timeout=hook_timeout)
         final_state, health = self._check_result_state(result.exit_code)
         finished_at = self._timestamp()
         with self.database.write() as connection:
-            if not self.database.update_resource(
+            state_updated = self.database.update_resource(
                 connection,
                 resource["id"],
                 state=final_state,
                 health=health,
                 updated_at=finished_at,
                 expected_state="checking",
-            ):
-                raise StateConflict(f"resource changed during check: {resource['id']}")
+            )
+            recorded_state = final_state
+            if not state_updated:
+                current = self.database.get_resource(connection, resource["id"])
+                recorded_state = current["state"] if current is not None else None
             self.database.add_event(
                 connection,
                 event_type="health_check_finished",
@@ -434,10 +451,14 @@ class PoolService:
                     "exit_code": result.exit_code,
                     "stdout": result.stdout,
                     "stderr": result.stderr,
-                    "resource_state": final_state,
+                    "resource_state": recorded_state,
+                    "attempted_resource_state": final_state,
+                    "state_updated": state_updated,
                 },
                 occurred_at=finished_at,
             )
+        if not state_updated:
+            raise StateConflict(f"resource changed during check: {resource['id']}")
         if result.exit_code != 0:
             raise HookFailed(
                 f"check hook failed for {resource['id']} with exit code {result.exit_code}"
@@ -477,19 +498,23 @@ class PoolService:
                 event_id=event_id,
             )
         environment = build_hook_environment(self.database, event_id, resource)
-        result = run_hook(executable, "recycle", environment)
+        hook_timeout = resource["class"]["hook_timeout"]
+        result = run_hook(executable, "recycle", environment, timeout=hook_timeout)
         final_state = self._recycle_result_state(result.exit_code)
         finished_at = self._timestamp()
         with self.database.write() as connection:
-            if not self.database.update_resource(
+            state_updated = self.database.update_resource(
                 connection,
                 resource["id"],
                 state=final_state,
                 health="red" if final_state == "dead" else None,
                 updated_at=finished_at,
                 expected_state="recycling",
-            ):
-                raise StateConflict(f"resource changed during recycle: {resource['id']}")
+            )
+            recorded_state = final_state
+            if not state_updated:
+                current = self.database.get_resource(connection, resource["id"])
+                recorded_state = current["state"] if current is not None else None
             self.database.add_event(
                 connection,
                 event_type="recycle_finished",
@@ -499,10 +524,14 @@ class PoolService:
                     "exit_code": result.exit_code,
                     "stdout": result.stdout,
                     "stderr": result.stderr,
-                    "resource_state": final_state,
+                    "resource_state": recorded_state,
+                    "attempted_resource_state": final_state,
+                    "state_updated": state_updated,
                 },
                 occurred_at=finished_at,
             )
+        if not state_updated:
+            raise StateConflict(f"resource changed during recycle: {resource['id']}")
         if result.exit_code != 0:
             raise HookFailed(
                 f"recycle hook failed for {resource['id']} with exit code {result.exit_code}"

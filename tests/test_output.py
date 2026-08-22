@@ -1,7 +1,8 @@
 import json
 import shlex
+import sys
 
-from pool_cli.output import render_json, render_lease_shell
+from pool_cli.output import enrich_purpose, render_json, render_lease_shell
 
 
 def sample_lease() -> dict[str, object]:
@@ -52,3 +53,37 @@ def test_json_output_retains_complete_metadata() -> None:
     decoded = json.loads(render_json(sample_lease()))
     assert decoded["metadata"]["bad-key"] == "json only"
     assert decoded["metadata"]["optional"] is None
+
+
+def test_enrich_purpose_parses_json_object() -> None:
+    result = enrich_purpose('{"job_id": "job-123", "attempt": "1"}')
+    assert result == {"job_id": "job-123", "attempt": "1"}
+
+
+def test_enrich_purpose_parses_json_array() -> None:
+    result = enrich_purpose("[1, 2, 3]")
+    assert result == [1, 2, 3]
+
+
+def test_enrich_purpose_preserves_plain_string() -> None:
+    assert enrich_purpose("just a note") == "just a note"
+
+
+def test_enrich_purpose_preserves_bare_number_string() -> None:
+    # A bare number like "42" shouldn't be coerced to int
+    assert enrich_purpose("42") == "42"
+
+
+def test_enrich_purpose_preserves_none() -> None:
+    assert enrich_purpose(None) is None
+
+
+def test_enrich_purpose_preserves_invalid_json() -> None:
+    assert enrich_purpose("{not valid json") == "{not valid json"
+
+
+def test_enrich_purpose_preserves_json_beyond_recursion_limit() -> None:
+    depth = sys.getrecursionlimit() + 100
+    value = "[" * depth + "]" * depth
+
+    assert enrich_purpose(value) == value

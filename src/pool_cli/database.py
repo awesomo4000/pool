@@ -9,8 +9,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from pool_cli.errors import StateConflict
+from pool_cli.errors import DatabaseVersionError, StateConflict
 from pool_cli.models import PoolConfig
+
+_SCHEMA_VERSION = 2
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS pool_metadata (
@@ -21,7 +23,8 @@ CREATE TABLE IF NOT EXISTS classes (
     name TEXT PRIMARY KEY,
     default_ttl_seconds INTEGER NOT NULL CHECK (default_ttl_seconds > 0),
     stale_policy TEXT NOT NULL CHECK (stale_policy IN ('dirty')),
-    direct_ready_on_clean_release INTEGER NOT NULL CHECK (direct_ready_on_clean_release IN (0, 1))
+    direct_ready_on_clean_release INTEGER NOT NULL CHECK (direct_ready_on_clean_release IN (0, 1)),
+    hook_timeout INTEGER NOT NULL DEFAULT 120 CHECK (hook_timeout > 0)
 );
 CREATE TABLE IF NOT EXISTS class_hooks (
     class_name TEXT NOT NULL REFERENCES classes(name) ON DELETE CASCADE,
@@ -88,13 +91,176 @@ class Database:
     def __init__(self, path: Path | str) -> None:
         self.path = Path(path).expanduser().resolve()
 
-    def connect(self) -> sqlite3.Connection:
+    def _raw_connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.path, timeout=5.0)
         connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA foreign_keys = ON")
-        connection.execute("PRAGMA busy_timeout = 5000")
-        connection.execute("PRAGMA journal_mode = WAL")
+        try:
+            connection.execute("PRAGMA foreign_keys = ON")
+            connection.execute("PRAGMA busy_timeout = 5000")
+            connection.execute("PRAGMA journal_mode = WAL")
+        except BaseException:
+            connection.close()
+            raise
         return connection
+
+    def _read_only_connect(self) -> sqlite3.Connection:
+        connection = sqlite3.connect(
+            f"{self.path.as_uri()}?mode=ro",
+            uri=True,
+            timeout=5.0,
+        )
+        connection.row_factory = sqlite3.Row
+        try:
+            connection.execute("PRAGMA query_only = ON")
+            connection.execute("PRAGMA busy_timeout = 5000")
+        except BaseException:
+            connection.close()
+            raise
+        return connection
+
+    def connect(self) -> sqlite3.Connection:
+        connection = self._raw_connect()
+        try:
+            current_version, auto_migrate = self._schema_state(connection)
+            if current_version is None:
+                return connection
+            if current_version > _SCHEMA_VERSION:
+                raise DatabaseVersionError(self.path, current_version, _SCHEMA_VERSION)
+            if current_version < _SCHEMA_VERSION:
+                if not auto_migrate:
+                    raise DatabaseVersionError(self.path, current_version, _SCHEMA_VERSION)
+                self._upgrade_connection(connection, current_version)
+        except BaseException:
+            connection.close()
+            raise
+        return connection
+
+    def schema_status(self) -> dict[str, int | bool]:
+        connection = self._read_only_connect()
+        try:
+            current_version, auto_migrate = self._schema_state(connection)
+            if current_version is None:
+                raise StateConflict(f"pool database is not initialized: {self.path}")
+            return {
+                "current_version": current_version,
+                "required_version": _SCHEMA_VERSION,
+                "auto_migrate": auto_migrate,
+            }
+        finally:
+            connection.close()
+
+    def upgrade(self, *, auto_migrate: bool | None = None) -> dict[str, int | bool]:
+        connection = self._raw_connect()
+        try:
+            current_version, stored_auto_migrate = self._schema_state(connection)
+            if current_version is None:
+                raise StateConflict(f"pool database is not initialized: {self.path}")
+            if current_version > _SCHEMA_VERSION:
+                raise DatabaseVersionError(self.path, current_version, _SCHEMA_VERSION)
+            from_version = current_version
+            if current_version < _SCHEMA_VERSION or auto_migrate is not None:
+                self._upgrade_connection(
+                    connection,
+                    current_version,
+                    auto_migrate=auto_migrate,
+                )
+            effective_auto_migrate = stored_auto_migrate if auto_migrate is None else auto_migrate
+            return {
+                "from_version": from_version,
+                "to_version": _SCHEMA_VERSION,
+                "migrated": from_version < _SCHEMA_VERSION,
+                "auto_migrate": effective_auto_migrate,
+            }
+        finally:
+            connection.close()
+
+    def _schema_state(self, connection: sqlite3.Connection) -> tuple[int | None, bool]:
+        has_metadata = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'pool_metadata'"
+        ).fetchone()
+        if has_metadata is None:
+            return None, False
+        metadata = dict(
+            connection.execute(
+                """
+                SELECT key, value
+                FROM pool_metadata
+                WHERE key IN ('initialized', 'schema_version', 'database.auto_migrate')
+                """
+            )
+        )
+        version_value = metadata.get("schema_version")
+        if version_value is None:
+            current_version = 1 if metadata.get("initialized") == "1" else None
+        else:
+            try:
+                current_version = int(version_value)
+            except ValueError as exc:
+                raise StateConflict(
+                    f"database has invalid schema version {version_value!r}: {self.path}"
+                ) from exc
+        return current_version, metadata.get("database.auto_migrate") == "true"
+
+    def _upgrade_connection(
+        self,
+        connection: sqlite3.Connection,
+        current_version: int,
+        *,
+        auto_migrate: bool | None = None,
+    ) -> None:
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            locked_version, _ = self._schema_state(connection)
+            if locked_version is None:
+                raise StateConflict(f"pool database is not initialized: {self.path}")
+            if locked_version > _SCHEMA_VERSION:
+                raise DatabaseVersionError(
+                    self.path,
+                    locked_version,
+                    _SCHEMA_VERSION,
+                )
+            current_version = locked_version
+            while current_version < _SCHEMA_VERSION:
+                if current_version == 1:
+                    self._migrate_v1_to_v2(connection)
+                else:
+                    raise StateConflict(
+                        f"no migration from database schema version {current_version}"
+                    )
+                current_version += 1
+                connection.execute(
+                    """
+                    INSERT INTO pool_metadata (key, value)
+                    VALUES ('schema_version', ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                    """,
+                    (str(current_version),),
+                )
+            if auto_migrate is not None:
+                connection.execute(
+                    """
+                    INSERT INTO pool_metadata (key, value)
+                    VALUES ('database.auto_migrate', ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                    """,
+                    (str(auto_migrate).lower(),),
+                )
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
+
+    @staticmethod
+    def _migrate_v1_to_v2(connection: sqlite3.Connection) -> None:
+        columns = {row["name"] for row in connection.execute("PRAGMA table_info(classes)")}
+        if "hook_timeout" not in columns:
+            connection.execute(
+                """
+                ALTER TABLE classes
+                ADD COLUMN hook_timeout INTEGER NOT NULL DEFAULT 120
+                    CHECK (hook_timeout > 0)
+                """
+            )
 
     @contextmanager
     def write(self) -> Iterator[sqlite3.Connection]:
@@ -130,20 +296,28 @@ class Database:
             ).fetchone()[0]
             if initialized:
                 raise StateConflict(f"pool database already initialized: {self.path}")
-            connection.execute("INSERT INTO pool_metadata (key, value) VALUES ('initialized', '1')")
+            connection.executemany(
+                "INSERT INTO pool_metadata (key, value) VALUES (?, ?)",
+                [
+                    ("initialized", "1"),
+                    ("schema_version", str(_SCHEMA_VERSION)),
+                    ("database.auto_migrate", str(config.database.auto_migrate).lower()),
+                ],
+            )
             for class_config in config.classes.values():
                 connection.execute(
                     """
                     INSERT INTO classes (
                         name, default_ttl_seconds, stale_policy,
-                        direct_ready_on_clean_release
-                    ) VALUES (?, ?, ?, ?)
+                        direct_ready_on_clean_release, hook_timeout
+                    ) VALUES (?, ?, ?, ?, ?)
                     """,
                     (
                         class_config.name,
                         class_config.default_ttl_seconds,
                         class_config.stale_policy,
                         int(class_config.direct_ready_on_clean_release),
+                        class_config.hook_timeout,
                     ),
                 )
                 connection.executemany(
@@ -258,11 +432,272 @@ class Database:
                 if (resource := self.get_resource(connection, row["id"])) is not None
             ]
 
+    def configuration_snapshot(
+        self,
+        connection: sqlite3.Connection | None = None,
+    ) -> dict[str, Any]:
+        owns_connection = connection is None
+        active_connection = connection or self.connect()
+        try:
+            metadata = dict(
+                active_connection.execute(
+                    """
+                    SELECT key, value FROM pool_metadata
+                    WHERE key IN ('database.auto_migrate', 'config.disabled_resources')
+                    """
+                )
+            )
+            try:
+                configuration_disabled = set(
+                    json.loads(metadata.get("config.disabled_resources", "[]"))
+                )
+            except (json.JSONDecodeError, TypeError):
+                configuration_disabled = set()
+            class_names = active_connection.execute(
+                "SELECT name FROM classes ORDER BY name"
+            ).fetchall()
+            classes = {
+                row["name"]: self.get_class(active_connection, row["name"]) for row in class_names
+            }
+            resource_rows = active_connection.execute(
+                """
+                SELECT r.id, r.class_name, r.state, r.health,
+                       EXISTS(
+                           SELECT 1 FROM leases AS l
+                           WHERE l.resource_id = r.id AND l.state = 'active'
+                       ) AS active_lease
+                FROM resources AS r
+                ORDER BY r.id
+                """
+            ).fetchall()
+            resources = {
+                row["id"]: {
+                    "class_name": row["class_name"],
+                    "state": row["state"],
+                    "health": row["health"],
+                    "metadata": self._metadata(active_connection, row["id"]),
+                    "configuration_disabled": row["id"] in configuration_disabled,
+                    "active_lease": bool(row["active_lease"]),
+                }
+                for row in resource_rows
+            }
+            return {
+                "database": {"auto_migrate": metadata.get("database.auto_migrate") == "true"},
+                "classes": classes,
+                "resources": resources,
+            }
+        finally:
+            if owns_connection:
+                active_connection.close()
+
+    def apply_configuration(
+        self,
+        connection: sqlite3.Connection,
+        config: PoolConfig,
+        actions: list[dict[str, object]],
+    ) -> None:
+        timestamp = utc_now()
+        resources_by_id = {resource.id: resource for resource in config.resources}
+        for class_config in config.classes.values():
+            connection.execute(
+                """
+                INSERT INTO classes (
+                    name, default_ttl_seconds, stale_policy,
+                    direct_ready_on_clean_release, hook_timeout
+                ) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(name) DO UPDATE SET
+                    default_ttl_seconds = excluded.default_ttl_seconds,
+                    stale_policy = excluded.stale_policy,
+                    direct_ready_on_clean_release = excluded.direct_ready_on_clean_release,
+                    hook_timeout = excluded.hook_timeout
+                """,
+                (
+                    class_config.name,
+                    class_config.default_ttl_seconds,
+                    class_config.stale_policy,
+                    int(class_config.direct_ready_on_clean_release),
+                    class_config.hook_timeout,
+                ),
+            )
+            connection.execute(
+                "DELETE FROM class_hooks WHERE class_name = ?",
+                (class_config.name,),
+            )
+            connection.executemany(
+                "INSERT INTO class_hooks (class_name, phase, executable) VALUES (?, ?, ?)",
+                [
+                    (class_config.name, phase, executable)
+                    for phase, executable in class_config.hooks.items()
+                ],
+            )
+
+        disabled_resources = {
+            resource_id
+            for resource_id, resource in self.configuration_snapshot(connection)[
+                "resources"
+            ].items()
+            if resource["configuration_disabled"]
+        }
+        for action in actions:
+            if action["target_type"] != "resource":
+                continue
+            resource_id = str(action["target_id"])
+            operation = action["action"]
+            if operation == "add":
+                resource = resources_by_id[resource_id]
+                connection.execute(
+                    """
+                    INSERT INTO resources (id, class_name, state, health, updated_at)
+                    VALUES (?, ?, 'ready', 'unknown', ?)
+                    """,
+                    (resource.id, resource.class_name, timestamp),
+                )
+                self._replace_resource_metadata(connection, resource.id, resource.metadata)
+                self.add_event(
+                    connection,
+                    event_type="config_resource_added",
+                    resource_id=resource_id,
+                    details={
+                        "class": resource.class_name,
+                        "metadata": resource.metadata,
+                    },
+                    occurred_at=timestamp,
+                )
+            elif operation == "disable":
+                connection.execute(
+                    """
+                    UPDATE resources
+                    SET state = 'disabled', updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (timestamp, resource_id),
+                )
+                disabled_resources.add(resource_id)
+                self.add_event(
+                    connection,
+                    event_type="config_resource_disabled",
+                    resource_id=resource_id,
+                    details={
+                        "reason": "absent from TOML",
+                        "history_preserved": True,
+                    },
+                    occurred_at=timestamp,
+                )
+            elif operation == "enable_dirty":
+                resource = resources_by_id[resource_id]
+                connection.execute(
+                    """
+                    UPDATE resources
+                    SET class_name = ?, state = 'dirty', updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (resource.class_name, timestamp, resource_id),
+                )
+                self._replace_resource_metadata(
+                    connection,
+                    resource_id,
+                    resource.metadata,
+                )
+                disabled_resources.discard(resource_id)
+                self.add_event(
+                    connection,
+                    event_type="config_resource_enabled_dirty",
+                    resource_id=resource_id,
+                    details={
+                        "class": resource.class_name,
+                        "metadata": resource.metadata,
+                    },
+                    occurred_at=timestamp,
+                )
+            elif operation == "update":
+                resource = resources_by_id[resource_id]
+                state = action["details"].get("state")
+                if state is None:
+                    connection.execute(
+                        """
+                        UPDATE resources
+                        SET class_name = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (resource.class_name, timestamp, resource_id),
+                    )
+                else:
+                    connection.execute(
+                        """
+                        UPDATE resources
+                        SET class_name = ?, state = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (resource.class_name, state, timestamp, resource_id),
+                    )
+                self._replace_resource_metadata(
+                    connection,
+                    resource_id,
+                    resource.metadata,
+                )
+                self.add_event(
+                    connection,
+                    event_type="config_resource_updated",
+                    resource_id=resource_id,
+                    details=action["details"],
+                    occurred_at=timestamp,
+                )
+
+        connection.execute(
+            """
+            INSERT INTO pool_metadata (key, value)
+            VALUES ('database.auto_migrate', ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """,
+            (str(config.database.auto_migrate).lower(),),
+        )
+        connection.execute(
+            """
+            INSERT INTO pool_metadata (key, value)
+            VALUES ('config.disabled_resources', ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """,
+            (json.dumps(sorted(disabled_resources), separators=(",", ":")),),
+        )
+
+    def set_auto_migrate(self, enabled: bool) -> dict[str, bool]:
+        with self.write() as connection:
+            connection.execute(
+                """
+                INSERT INTO pool_metadata (key, value)
+                VALUES ('database.auto_migrate', ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (str(enabled).lower(),),
+            )
+        return {"auto_migrate": enabled}
+
+    @staticmethod
+    def _replace_resource_metadata(
+        connection: sqlite3.Connection,
+        resource_id: str,
+        metadata: dict[str, object],
+    ) -> None:
+        connection.execute(
+            "DELETE FROM resource_metadata WHERE resource_id = ?",
+            (resource_id,),
+        )
+        connection.executemany(
+            """
+            INSERT INTO resource_metadata (resource_id, key, value_json)
+            VALUES (?, ?, ?)
+            """,
+            [
+                (resource_id, key, json.dumps(value, separators=(",", ":")))
+                for key, value in metadata.items()
+            ],
+        )
+
     def get_class(self, connection: sqlite3.Connection, class_name: str) -> dict[str, Any] | None:
         row = connection.execute(
             """
             SELECT name, default_ttl_seconds, stale_policy,
-                   direct_ready_on_clean_release
+                   direct_ready_on_clean_release, hook_timeout
             FROM classes WHERE name = ?
             """,
             (class_name,),
@@ -278,6 +713,7 @@ class Database:
             "default_ttl_seconds": row["default_ttl_seconds"],
             "stale_policy": row["stale_policy"],
             "direct_ready_on_clean_release": bool(row["direct_ready_on_clean_release"]),
+            "hook_timeout": row["hook_timeout"],
             "hooks": {item["phase"]: item["executable"] for item in hooks},
         }
 

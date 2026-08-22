@@ -33,6 +33,7 @@ class ClassConfig:
     default_ttl_seconds: int
     stale_policy: str = "dirty"
     direct_ready_on_clean_release: bool = False
+    hook_timeout: int = 120
     hooks: dict[str, str] = field(default_factory=dict)
 
 
@@ -44,10 +45,16 @@ class ResourceConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class DatabaseConfig:
+    auto_migrate: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class PoolConfig:
     source: Path
     classes: dict[str, ClassConfig]
     resources: tuple[ResourceConfig, ...]
+    database: DatabaseConfig = field(default_factory=DatabaseConfig)
 
 
 @dataclass(frozen=True, slots=True)
