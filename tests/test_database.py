@@ -135,3 +135,45 @@ def test_write_rolls_back_on_error(tmp_path: Path, pool_config: PoolConfig) -> N
         raise RuntimeError("abort")
 
     assert db.status("vm")[0]["state"] == "ready"
+
+
+def test_connect_migrates_existing_class_settings(tmp_path: Path) -> None:
+    path = tmp_path / "pool.sqlite"
+    with sqlite3.connect(path) as connection:
+        connection.executescript(
+            """
+            CREATE TABLE pool_metadata (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            CREATE TABLE classes (
+                name TEXT PRIMARY KEY,
+                default_ttl_seconds INTEGER NOT NULL,
+                stale_policy TEXT NOT NULL,
+                direct_ready_on_clean_release INTEGER NOT NULL
+            );
+            CREATE TABLE class_hooks (
+                class_name TEXT NOT NULL,
+                phase TEXT NOT NULL,
+                executable TEXT NOT NULL,
+                PRIMARY KEY (class_name, phase)
+            );
+            INSERT INTO pool_metadata (key, value) VALUES ('initialized', '1');
+            INSERT INTO classes (
+                name, default_ttl_seconds, stale_policy,
+                direct_ready_on_clean_release
+            ) VALUES ('vm', 600, 'dirty', 0);
+            """
+        )
+
+    db = Database(path)
+    with db.connect() as connection:
+        class_config = db.get_class(connection, "vm")
+        schema_version = connection.execute(
+            "SELECT value FROM pool_metadata WHERE key = 'schema_version'"
+        ).fetchone()
+
+    assert class_config is not None
+    assert class_config["hook_timeout"] == 120
+    assert schema_version is not None
+    assert schema_version[0] == "2"

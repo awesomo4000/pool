@@ -12,6 +12,8 @@ from typing import Any
 from pool_cli.errors import StateConflict
 from pool_cli.models import PoolConfig
 
+_SCHEMA_VERSION = 2
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS pool_metadata (
     key TEXT PRIMARY KEY,
@@ -92,10 +94,56 @@ class Database:
     def connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.path, timeout=5.0)
         connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA foreign_keys = ON")
-        connection.execute("PRAGMA busy_timeout = 5000")
-        connection.execute("PRAGMA journal_mode = WAL")
+        try:
+            connection.execute("PRAGMA foreign_keys = ON")
+            connection.execute("PRAGMA busy_timeout = 5000")
+            connection.execute("PRAGMA journal_mode = WAL")
+            self._migrate(connection)
+        except BaseException:
+            connection.close()
+            raise
         return connection
+
+    @staticmethod
+    def _migrate(connection: sqlite3.Connection) -> None:
+        has_classes = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'classes'"
+        ).fetchone()
+        if has_classes is None:
+            return
+        version_row = connection.execute(
+            "SELECT value FROM pool_metadata WHERE key = 'schema_version'"
+        ).fetchone()
+        if version_row is not None and int(version_row[0]) >= _SCHEMA_VERSION:
+            return
+
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            version_row = connection.execute(
+                "SELECT value FROM pool_metadata WHERE key = 'schema_version'"
+            ).fetchone()
+            if version_row is None or int(version_row[0]) < _SCHEMA_VERSION:
+                columns = {row["name"] for row in connection.execute("PRAGMA table_info(classes)")}
+                if "hook_timeout" not in columns:
+                    connection.execute(
+                        """
+                        ALTER TABLE classes
+                        ADD COLUMN hook_timeout INTEGER NOT NULL DEFAULT 120
+                            CHECK (hook_timeout > 0)
+                        """
+                    )
+                connection.execute(
+                    """
+                    INSERT INTO pool_metadata (key, value)
+                    VALUES ('schema_version', ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                    """,
+                    (str(_SCHEMA_VERSION),),
+                )
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
 
     @contextmanager
     def write(self) -> Iterator[sqlite3.Connection]:
