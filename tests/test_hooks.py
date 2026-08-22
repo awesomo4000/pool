@@ -1,11 +1,10 @@
 import os
 import shlex
-import signal
 import sys
 import time
-from contextlib import suppress
 from pathlib import Path
 
+import psutil
 import pytest
 
 from pool_cli.database import Database
@@ -34,11 +33,10 @@ exit {exit_code}
 
 
 def state_mutating_hook(tmp_path: Path, name: str, state: str) -> str:
-    hook = tmp_path / name
-    hook.write_text(
+    program = tmp_path / f".{name}.py"
+    program.write_text(
         "\n".join(
             [
-                f"#!{sys.executable}",
                 "import os",
                 "import sqlite3",
                 'with sqlite3.connect(os.environ["POOL_DB"]) as connection:',
@@ -48,6 +46,10 @@ def state_mutating_hook(tmp_path: Path, name: str, state: str) -> str:
                 "    )",
             ]
         )
+    )
+    hook = tmp_path / name
+    hook.write_text(
+        f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(program))} "$@"\n'
     )
     hook.chmod(0o755)
     return str(hook)
@@ -268,6 +270,7 @@ def test_hook_timeout_terminates_descendant_processes(tmp_path: Path) -> None:
             [
                 "import os",
                 "import signal",
+                "import psutil",
                 "from pathlib import Path",
                 f"ready = Path({str(ready)!r})",
                 f"stopped = Path({str(stopped)!r})",
@@ -275,7 +278,7 @@ def test_hook_timeout_terminates_descendant_processes(tmp_path: Path) -> None:
                 "    stopped.write_text('stopped')",
                 "    raise SystemExit",
                 "signal.signal(signal.SIGTERM, stop)",
-                "ready.write_text(str(os.getpid()))",
+                "ready.write_text(f'{os.getpid()}:{psutil.Process().create_time()}')",
                 "signal.pause()",
             ]
         )
@@ -294,8 +297,13 @@ def test_hook_timeout_terminates_descendant_processes(tmp_path: Path) -> None:
         assert stopped.read_text() == "stopped"
     finally:
         if ready.exists():
-            with suppress(ProcessLookupError):
-                os.kill(int(ready.read_text()), signal.SIGKILL)
+            pid, create_time = ready.read_text().split(":", 1)
+            try:
+                child_process = psutil.Process(int(pid))
+                if child_process.create_time() == float(create_time):
+                    child_process.kill()
+            except (psutil.AccessDenied, psutil.NoSuchProcess):
+                pass
 
 
 def test_hook_timeout_none_does_not_limit(tmp_path: Path) -> None:
@@ -368,14 +376,22 @@ def test_recycle_records_finished_event_even_on_concurrent_state_change(
     finished = [e for e in events if e["event_type"] == "recycle_finished"]
     assert len(finished) == 1, f"expected 1 recycle_finished event, got {len(finished)}"
     assert finished[0]["details"]["state_updated"] is False
+    assert finished[0]["details"]["resource_state"] == "dirty"
+    assert finished[0]["details"]["attempted_resource_state"] == "recycling"
     assert finished[0]["details"]["exit_code"] == 0
 
 
 def test_check_records_finished_event_even_on_concurrent_state_change(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A concurrent state change still produces a completed check event."""
-    hook = state_mutating_hook(tmp_path, "check_state_change.py", "ready")
+    interpreter_dir = tmp_path / "python runtime"
+    interpreter_dir.mkdir()
+    interpreter = interpreter_dir / "python"
+    interpreter.symlink_to(sys.executable)
+    monkeypatch.setattr(sys, "executable", str(interpreter))
+    hook = state_mutating_hook(tmp_path, "check_state_change.py", "dirty")
     config = PoolConfig(
         source=tmp_path / "pool.toml",
         classes={"vm": ClassConfig("vm", 600, hooks={"check": hook, "recycle": hook})},
@@ -390,4 +406,6 @@ def test_check_records_finished_event_even_on_concurrent_state_change(
     finished = [e for e in events if e["event_type"] == "health_check_finished"]
     assert len(finished) == 1, f"expected 1 health_check_finished event, got {len(finished)}"
     assert finished[0]["details"]["state_updated"] is False
+    assert finished[0]["details"]["resource_state"] == "dirty"
+    assert finished[0]["details"]["attempted_resource_state"] == "ready"
     assert finished[0]["details"]["exit_code"] == 0

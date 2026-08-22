@@ -1,5 +1,6 @@
 import json
 import shlex
+import sys
 
 from pool_cli.output import enrich_purpose, render_json, render_lease_shell
 
@@ -79,3 +80,10 @@ def test_enrich_purpose_preserves_none() -> None:
 
 def test_enrich_purpose_preserves_invalid_json() -> None:
     assert enrich_purpose("{not valid json") == "{not valid json"
+
+
+def test_enrich_purpose_preserves_json_beyond_recursion_limit() -> None:
+    depth = sys.getrecursionlimit() + 100
+    value = "[" * depth + "]" * depth
+
+    assert enrich_purpose(value) == value

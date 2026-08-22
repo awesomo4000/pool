@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import shlex
 import sqlite3
 import subprocess
@@ -410,11 +411,11 @@ def test_status_human_shows_ttl_column(runner: CliRunner, tmp_path: Path) -> Non
     runner.invoke(main, ["lease", "vm", "--ttl", "5m", "--db", str(database)])
     result = runner.invoke(main, ["status", "--db", str(database)])
     assert result.exit_code == 0
-    assert "TTL" in result.output
-    # Should contain a duration like "4m" (not just the raw timestamp)
     lines = result.output.splitlines()
+    header = lines[0]
     leased_line = next(line for line in lines if "leased" in line)
-    assert "m" in leased_line  # e.g. "4m 59s"
+    ttl = leased_line[header.index("TTL") : header.index("HEALTH")].strip()
+    assert re.fullmatch(r"(?:[0-4]m(?: [0-5]?\d?s)?|[0-9]+s)", ttl)
 
 
 def test_status_json_includes_ttl_remaining_seconds(runner: CliRunner, tmp_path: Path) -> None:

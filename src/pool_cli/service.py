@@ -438,6 +438,10 @@ class PoolService:
                 updated_at=finished_at,
                 expected_state="checking",
             )
+            recorded_state = final_state
+            if not state_updated:
+                current = self.database.get_resource(connection, resource["id"])
+                recorded_state = current["state"] if current is not None else None
             self.database.add_event(
                 connection,
                 event_type="health_check_finished",
@@ -447,7 +451,8 @@ class PoolService:
                     "exit_code": result.exit_code,
                     "stdout": result.stdout,
                     "stderr": result.stderr,
-                    "resource_state": final_state,
+                    "resource_state": recorded_state,
+                    "attempted_resource_state": final_state,
                     "state_updated": state_updated,
                 },
                 occurred_at=finished_at,
@@ -506,6 +511,10 @@ class PoolService:
                 updated_at=finished_at,
                 expected_state="recycling",
             )
+            recorded_state = final_state
+            if not state_updated:
+                current = self.database.get_resource(connection, resource["id"])
+                recorded_state = current["state"] if current is not None else None
             self.database.add_event(
                 connection,
                 event_type="recycle_finished",
@@ -515,7 +524,8 @@ class PoolService:
                     "exit_code": result.exit_code,
                     "stdout": result.stdout,
                     "stderr": result.stderr,
-                    "resource_state": final_state,
+                    "resource_state": recorded_state,
+                    "attempted_resource_state": final_state,
                     "state_updated": state_updated,
                 },
                 occurred_at=finished_at,

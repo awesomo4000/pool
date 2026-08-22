@@ -5,6 +5,7 @@ import re
 import shlex
 from typing import Any
 
+_MAX_STRUCTURED_PURPOSE_DEPTH = 100
 _SAFE_VARIABLE = re.compile(r"^[A-Z_][A-Z0-9_]*$")
 _REQUIRED_LEASE_FIELDS = (
     ("LEASE_ID", "lease_id"),
@@ -51,8 +52,21 @@ def enrich_purpose(value: object) -> object:
         return value
     try:
         parsed = json.loads(value)
-    except (json.JSONDecodeError, ValueError):
+    except (json.JSONDecodeError, RecursionError, ValueError):
         return value
-    if isinstance(parsed, (dict, list)):
+    if isinstance(parsed, (dict, list)) and _within_structured_purpose_depth(parsed):
         return parsed
     return value
+
+
+def _within_structured_purpose_depth(value: dict[object, object] | list[object]) -> bool:
+    pending: list[tuple[object, int]] = [(value, 1)]
+    while pending:
+        item, depth = pending.pop()
+        if depth > _MAX_STRUCTURED_PURPOSE_DEPTH:
+            return False
+        if isinstance(item, dict):
+            pending.extend((child, depth + 1) for child in item.values())
+        elif isinstance(item, list):
+            pending.extend((child, depth + 1) for child in item)
+    return True
