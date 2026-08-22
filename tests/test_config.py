@@ -348,9 +348,7 @@ class = "vm"
 
 
 @pytest.mark.parametrize(("value", "expected"), [("true", True), ("false", False)])
-def test_database_auto_migrate_accepts_boolean(
-    tmp_path: Path, value: str, expected: bool
-) -> None:
+def test_database_auto_migrate_accepts_boolean(tmp_path: Path, value: str, expected: bool) -> None:
     config = tmp_path / "pool.toml"
     config.write_text(
         f"""

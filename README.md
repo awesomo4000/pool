@@ -8,6 +8,12 @@
 
 ```text
 pool init --config FILE [--db FILE]
+pool db version [--db FILE] [--json]
+pool db upgrade [--db FILE] [--config FILE] [--json]
+pool config show [--db FILE] [--json]
+pool config diff [--config FILE] [--db FILE] [--json]
+pool config apply [--config FILE] [--db FILE] [--dry-run] [--json]
+pool config set auto-migrate true|false [--db FILE] [--json]
 pool status [--class CLASS] [--json]
 pool lease CLASS [--ttl DURATION] [--purpose TEXT] [--wait] [--timeout DURATION]
 pool renew LEASE_ID [--ttl DURATION] [--force]
@@ -19,7 +25,7 @@ pool mark RESOURCE_ID STATE --force [--note TEXT]
 pool history [RESOURCE_ID] [--resource RESOURCE_ID] [--lease LEASE_ID] [--json]
 ```
 
-Every command that reads or changes pool state accepts `--db FILE`. Commands that report data accept `--json`.
+State commands accept `--db FILE`. Inspection and planning commands accept `--json`.
 
 ## DESCRIPTION
 
@@ -57,6 +63,9 @@ Python 3.11 or newer is required.
 The inventory is a TOML file. Classes define lease policy and hooks; resources provide stable IDs and arbitrary scalar metadata.
 
 ```toml
+[database]
+auto_migrate = false
+
 [classes.test-vm]
 default_ttl = "15m"
 stale_policy = "dirty"
@@ -83,6 +92,32 @@ class = "test-vm"
 host = "127.0.0.1"
 ssh_port = 2223
 ```
+
+TOML is desired configuration; SQLite is authoritative while commands run. Editing
+TOML does not change an initialized pool. Preview and apply changes explicitly:
+
+```sh
+pool config diff
+pool config apply --dry-run
+pool config apply
+```
+
+Application is transactional. Resources removed from TOML are preserved and
+configuration-disabled rather than deleted. Reintroduced resources become `dirty`.
+An active lease prevents removal or a class change and aborts the entire apply.
+
+Database schema migration is also explicit by default:
+
+```sh
+pool db version
+pool db upgrade
+pool config set auto-migrate true
+```
+
+The final command opts this database into automatic future migrations. New
+databases import the default policy from `[database].auto_migrate`. When migration
+is disabled, an older database fails before the requested operation and prints
+the exact `pool db upgrade --db FILE` command to run.
 
 Hook paths containing `/` are resolved relative to the configuration file. Bare executable names are found through `PATH`.
 
@@ -166,6 +201,21 @@ ready -> leased -> dirty -> recycling -> checking -> ready
 ### `pool init`
 
 Create a new SQLite database and import an inventory. An initialized database is not silently merged or replaced.
+
+### `pool db version` and `pool db upgrade`
+
+`pool db version` inspects the database and required CLI schema versions without
+migrating. `pool db upgrade` applies every required migration transactionally.
+Pass `--config FILE` to the upgrade command only when the future auto-migration
+policy should also be imported from TOML.
+
+### `pool config show`, `diff`, `apply`, and `set`
+
+`pool config show` reports the effective database configuration. `pool config
+diff` and `pool config apply --dry-run` return the same no-write plan. `pool
+config apply` writes that plan atomically; conflicts leave all configuration
+unchanged. `pool config set auto-migrate true|false` changes the migration policy
+stored in that database.
 
 ### `pool status`
 
@@ -291,7 +341,7 @@ leases     active and completed lease records
 events     timestamped append-only history
 ```
 
-Events include acquisitions, renewals, releases, expiration, reclamation, checks, recycling, forced actions, notes, artifacts, holder data, and hook output. `pool history --json` exports them in database order with UTC timestamps.
+Events include acquisitions, renewals, releases, expiration, reclamation, checks, recycling, configuration-driven resource changes, forced actions, notes, artifacts, holder data, and hook output. `pool history --json` exports them in database order with UTC timestamps.
 
 ## EXIT STATUS
 

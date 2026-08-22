@@ -77,6 +77,7 @@ def test_help_lists_complete_command_set(runner: CliRunner) -> None:
         "recycle",
         "mark",
         "db",
+        "config",
         "history",
     ):
         assert command in result.output
@@ -553,9 +554,7 @@ def test_db_upgrade_migrates_legacy_schema(runner: CliRunner, tmp_path: Path) ->
     assert runner.invoke(main, ["db", "version", "--db", str(database)]).exit_code == 0
 
 
-def test_db_upgrade_imports_auto_migrate_policy(
-    runner: CliRunner, tmp_path: Path
-) -> None:
+def test_db_upgrade_imports_auto_migrate_policy(runner: CliRunner, tmp_path: Path) -> None:
     config = write_config(tmp_path)
     text = config.read_text()
     config.write_text("[database]\nauto_migrate = true\n\n" + text)
@@ -577,11 +576,12 @@ def test_db_upgrade_imports_auto_migrate_policy(
 
     assert result.exit_code == 0, result.output
     assert json.loads(result.output)["auto_migrate"] is True
-    assert json.loads(
-        runner.invoke(
-            main, ["db", "version", "--db", str(database), "--json"]
-        ).output
-    )["auto_migrate"] is True
+    assert (
+        json.loads(runner.invoke(main, ["db", "version", "--db", str(database), "--json"]).output)[
+            "auto_migrate"
+        ]
+        is True
+    )
 
 
 def test_schema_mismatch_error_names_manual_upgrade_command(
@@ -595,3 +595,104 @@ def test_schema_mismatch_error_names_manual_upgrade_command(
     assert result.exit_code == 1
     assert "automatic migration is disabled" in result.output
     assert f"pool db upgrade --db '{database}'" in result.output
+
+
+def test_config_show_json_reports_effective_database_config(
+    runner: CliRunner, tmp_path: Path
+) -> None:
+    _, database = initialize(runner, tmp_path)
+
+    result = runner.invoke(main, ["config", "show", "--db", str(database), "--json"])
+
+    assert result.exit_code == 0, result.output
+    shown = json.loads(result.output)
+    assert shown["database"] == {"auto_migrate": False}
+    assert shown["classes"]["vm"]["hooks"]["check"].endswith("check.sh")
+    assert shown["resources"]["vm-01"]["metadata"]["host"] == "127.0.0.1"
+
+
+def test_config_apply_dry_run_and_apply_make_disable_explicit(
+    runner: CliRunner, tmp_path: Path
+) -> None:
+    config = write_config(tmp_path)
+    desired = tmp_path / "desired.toml"
+    desired.write_text(config.read_text())
+    config.write_text(
+        config.read_text()
+        + """
+
+[[resources]]
+id = "vm-02"
+class = "vm"
+"""
+    )
+    database = tmp_path / "pool.sqlite"
+    initialized = runner.invoke(
+        main,
+        ["init", "--config", str(config), "--db", str(database)],
+    )
+    assert initialized.exit_code == 0, initialized.output
+
+    diff = runner.invoke(
+        main,
+        [
+            "config",
+            "diff",
+            "--config",
+            str(desired),
+            "--db",
+            str(database),
+            "--json",
+        ],
+    )
+    dry_run = runner.invoke(
+        main,
+        [
+            "config",
+            "apply",
+            "--config",
+            str(desired),
+            "--db",
+            str(database),
+            "--dry-run",
+        ],
+    )
+
+    assert diff.exit_code == 0, diff.output
+    assert json.loads(diff.output)[0]["action"] == "disable"
+    assert "DISABLE resource vm-02" in dry_run.output
+    assert "absent from TOML" in dry_run.output
+    assert "history preserved" in dry_run.output
+    before = json.loads(runner.invoke(main, ["status", "--db", str(database), "--json"]).output)
+    assert next(row for row in before if row["resource_id"] == "vm-02")["state"] == "ready"
+
+    applied = runner.invoke(
+        main,
+        [
+            "config",
+            "apply",
+            "--config",
+            str(desired),
+            "--db",
+            str(database),
+        ],
+    )
+
+    assert applied.exit_code == 0, applied.output
+    assert "DISABLE resource vm-02" in applied.output
+    after = json.loads(runner.invoke(main, ["status", "--db", str(database), "--json"]).output)
+    assert next(row for row in after if row["resource_id"] == "vm-02")["state"] == "disabled"
+
+
+def test_config_set_auto_migrate_updates_database_policy(runner: CliRunner, tmp_path: Path) -> None:
+    _, database = initialize(runner, tmp_path)
+
+    result = runner.invoke(
+        main,
+        ["config", "set", "auto-migrate", "true", "--db", str(database), "--json"],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output) == {"auto_migrate": True}
+    version = runner.invoke(main, ["db", "version", "--db", str(database), "--json"])
+    assert json.loads(version.output)["auto_migrate"] is True

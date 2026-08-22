@@ -56,7 +56,6 @@ def test_initialize_records_inventory_and_events(tmp_path: Path, pool_config: Po
     ]
 
 
-
 @pytest.mark.parametrize("auto_migrate", [False, True])
 def test_initialize_records_schema_and_migration_policy(
     tmp_path: Path, pool_config: PoolConfig, auto_migrate: bool
@@ -75,6 +74,7 @@ def test_initialize_records_schema_and_migration_policy(
         metadata = dict(connection.execute("SELECT key, value FROM pool_metadata"))
     assert metadata["schema_version"] == "2"
     assert metadata["database.auto_migrate"] == str(auto_migrate).lower()
+
 
 def test_status_filters_by_class(tmp_path: Path, pool_config: PoolConfig) -> None:
     db = Database(tmp_path / "pool.sqlite")
@@ -271,3 +271,38 @@ def test_schema_status_never_migrates(tmp_path: Path) -> None:
         assert "hook_timeout" not in {
             row[1] for row in connection.execute("PRAGMA table_info(classes)")
         }
+
+
+def test_schema_status_preserves_journal_mode(tmp_path: Path) -> None:
+    path = tmp_path / "pool.sqlite"
+    create_legacy_database(path)
+    with sqlite3.connect(path) as connection:
+        assert connection.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+
+    Database(path).schema_status()
+
+    with sqlite3.connect(path) as connection:
+        assert connection.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+
+
+def test_schema_status_does_not_create_a_missing_database(tmp_path: Path) -> None:
+    path = tmp_path / "missing.sqlite"
+
+    with pytest.raises(sqlite3.OperationalError):
+        Database(path).schema_status()
+
+    assert not path.exists()
+
+
+def test_upgrade_rejects_newer_schema_seen_after_write_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "pool.sqlite"
+    create_legacy_database(path)
+    database = Database(path)
+    observed_states = iter(((1, False), (999, False)))
+    monkeypatch.setattr(database, "_schema_state", lambda _connection: next(observed_states))
+
+    with pytest.raises(DatabaseVersionError, match="newer than supported"):
+        database.upgrade()

@@ -2,7 +2,7 @@
 
 ## Scope
 
-Build the complete minimal viable version from `00-pool-system.md` plus the specified `mark` and `history` operator commands. The shipped command set is `init`, `status`, `lease`, `renew`, `release`, `reap`, `check`, `recycle`, `mark`, and `history`. `pool run`, daemonization, remote coordination, and nonlocal liveness probes remain out of scope.
+Build the complete minimal viable version from `00-pool-system.md` plus the specified operator and database-management commands. The shipped command set is `init`, `db`, `config`, `status`, `lease`, `renew`, `release`, `reap`, `check`, `recycle`, `mark`, and `history`. `pool run`, daemonization, remote coordination, and nonlocal liveness probes remain out of scope.
 
 The project uses a `src/` Python package, a PEP 621 `pyproject.toml`, a locked `uv` development environment, and a `pool` console script so a future GitHub repository can be installed with `uv tool install git+<repository-url>`.
 
@@ -16,6 +16,7 @@ The project uses a `src/` Python package, a PEP 621 `pyproject.toml`, a locked `
 
 - `pool_cli.cli`: Click commands, shared `--db` resolution, rendering, and exception-to-exit-code mapping.
 - `pool_cli.config`: TOML parsing, strict inventory validation, starter creation, duration parsing, and hook path resolution relative to the configuration file.
+- `pool_cli.configuration`: effective configuration inspection, desired/effective diff planning, and transactional apply orchestration.
 - `pool_cli.database`: schema creation, connections, `BEGIN IMMEDIATE` transactions, state mutations, query projection, and audit event insertion.
 - `pool_cli.identity`: holder capture, caller matching, and conservative local-process liveness checks using parent PID plus process creation time.
 - `pool_cli.hooks`: direct executable invocation, environment construction, output capture, and hook exit classification.
@@ -37,7 +38,7 @@ SQLite uses foreign keys, WAL mode, a busy timeout, and explicit transactions. L
 
 A hook workflow first commits an intermediate `checking` or `recycling` state and start event. It then runs the executable. A second transaction records output and applies the final state. This prevents leasing the resource during external work without holding a database write lock for an unbounded duration. A concurrent state change prevents the final state update but does not suppress the matching finished event.
 
-The schema stores classes, class hooks, resources, metadata, leases, and append-only events. Timestamps are UTC RFC 3339 strings. Metadata and structured event details are JSON objects. Every important state transition has an event ID and timestamp. Schema version 2 adds the class hook timeout; connecting to a version 1 database migrates it transactionally with the default value.
+The schema stores classes, class hooks, resources, metadata, leases, append-only events, the effective migration policy, and configuration-disabled resource IDs. Timestamps are UTC RFC 3339 strings. Metadata and structured event details are JSON objects. Every important state transition has an event ID and timestamp. Schema version 2 adds class hook timeouts and establishes explicit migration-policy handling; configuration-disable provenance uses versioned metadata rather than a structural schema change. Older databases migrate transactionally only after `pool db upgrade` or when their stored `database.auto_migrate` policy is true.
 
 ## Holder identity and ownership
 
@@ -58,6 +59,8 @@ Reaping treats a holder as dead only on the local host when psutil proves that i
 - `recycle` targets one resource or dirty resources in a class and reports progress in human mode. Exit 0 immediately runs `check`; exit 10 leaves dirty; exit 20 makes dead; other nonzero results leave dirty and return exit code 6.
 - `mark` requires `--force`, applies only the four administrative states from the specification, and records both state and forced-action events.
 - `status` joins current resources to active leases and derives remaining TTL. `history` supports simultaneous resource and lease filters.
+- `db version` reports schema compatibility without writing; `db upgrade` applies pending schema changes transactionally.
+- `config show` renders effective SQLite configuration. `config diff` and `config apply --dry-run` plan without writes; `config apply` synchronizes TOML atomically while preserving history, and `config set auto-migrate` changes database-local migration policy.
 
 ## Output and errors
 

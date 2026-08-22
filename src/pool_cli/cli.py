@@ -1,5 +1,6 @@
 """Click command-line interface for pool."""
 
+import json
 import sqlite3
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -14,6 +15,7 @@ from pool_cli.config import (
     parse_duration,
     write_starter_config,
 )
+from pool_cli.configuration import ConfigurationService
 from pool_cli.database import Database
 from pool_cli.errors import ConfigurationError, PoolError
 from pool_cli.output import enrich_purpose, render_json, render_lease_shell
@@ -114,6 +116,90 @@ def database_upgrade_command(
         result,
         json_output,
         f"{action} schema {result['to_version']} in {Path(database_path).expanduser().resolve()}",
+    )
+
+
+@main.group("config")
+def configuration_group() -> None:
+    """Inspect and explicitly apply pool configuration."""
+
+
+@configuration_group.command("show")
+@db_option
+@json_option
+def configuration_show_command(database_path: Path, json_output: bool) -> None:
+    """Show the effective configuration stored in SQLite."""
+    result = ConfigurationService(Database(database_path)).show()
+    click.echo(
+        render_json(result) if json_output else _render_effective_config(result),
+        nl=False,
+    )
+
+
+@configuration_group.command("diff")
+@click.option(
+    "--config",
+    "config_path",
+    type=click.Path(path_type=Path, dir_okay=False, exists=True),
+    default=DEFAULT_CONFIG_PATH,
+    show_default=True,
+)
+@db_option
+@json_option
+def configuration_diff_command(
+    config_path: Path,
+    database_path: Path,
+    json_output: bool,
+) -> None:
+    """Show changes needed to apply TOML without writing them."""
+    actions = ConfigurationService(Database(database_path)).plan(load_config(config_path))
+    _emit_configuration_actions(actions, json_output)
+
+
+@configuration_group.command("apply")
+@click.option(
+    "--config",
+    "config_path",
+    type=click.Path(path_type=Path, dir_okay=False, exists=True),
+    default=DEFAULT_CONFIG_PATH,
+    show_default=True,
+)
+@click.option("--dry-run", is_flag=True, help="Show the plan without writing it.")
+@db_option
+@json_option
+def configuration_apply_command(
+    config_path: Path,
+    dry_run: bool,
+    database_path: Path,
+    json_output: bool,
+) -> None:
+    """Transactionally apply desired TOML configuration."""
+    actions = ConfigurationService(Database(database_path)).apply(
+        load_config(config_path),
+        dry_run=dry_run,
+    )
+    _emit_configuration_actions(actions, json_output)
+
+
+@configuration_group.command("set")
+@click.argument("setting", type=click.Choice(["auto-migrate"]))
+@click.argument("value", type=click.Choice(["true", "false"]))
+@db_option
+@json_option
+def configuration_set_command(
+    setting: str,
+    value: str,
+    database_path: Path,
+    json_output: bool,
+) -> None:
+    """Set one effective database configuration value."""
+    if setting != "auto-migrate":
+        raise click.UsageError(f"unsupported setting: {setting}")
+    result = ConfigurationService(Database(database_path)).set_auto_migrate(value == "true")
+    _emit(
+        result,
+        json_output,
+        f"Set database auto-migrate to {value}",
     )
 
 
@@ -400,6 +486,78 @@ def history_command(
 
 def _emit(value: object, json_output: bool, human: str) -> None:
     click.echo(render_json(value), nl=False) if json_output else click.echo(human)
+
+
+def _render_effective_config(value: dict[str, Any]) -> str:
+    classes = value["classes"]
+    resources = value["resources"]
+    sections = [
+        "DATABASE",
+        _table(
+            ("SETTING", "VALUE"),
+            [
+                (
+                    "auto_migrate",
+                    str(value["database"]["auto_migrate"]).lower(),
+                )
+            ],
+        ),
+        "",
+        "CLASSES",
+        _table(
+            ("CLASS", "TTL", "STALE", "DIRECT_READY", "HOOK_TIMEOUT", "HOOKS"),
+            [
+                (
+                    class_name,
+                    item["default_ttl_seconds"],
+                    item["stale_policy"],
+                    str(item["direct_ready_on_clean_release"]).lower(),
+                    item["hook_timeout"],
+                    json.dumps(item["hooks"], sort_keys=True),
+                )
+                for class_name, item in classes.items()
+            ],
+        ),
+        "",
+        "RESOURCES",
+        _table(
+            ("RESOURCE", "CLASS", "STATE", "CONFIG_DISABLED", "METADATA"),
+            [
+                (
+                    resource_id,
+                    item["class_name"],
+                    item["state"],
+                    str(item["configuration_disabled"]).lower(),
+                    json.dumps(item["metadata"], sort_keys=True),
+                )
+                for resource_id, item in resources.items()
+            ],
+        ),
+    ]
+    return "\n".join(sections) + "\n"
+
+
+def _emit_configuration_actions(
+    actions: list[dict[str, object]],
+    json_output: bool,
+) -> None:
+    if json_output:
+        click.echo(render_json(actions), nl=False)
+        return
+    if not actions:
+        click.echo("Configuration is in sync")
+        return
+    for action in actions:
+        operation = str(action["action"]).upper()
+        target_type = action["target_type"]
+        target_id = action["target_id"]
+        details = action["details"]
+        if operation == "DISABLE":
+            click.echo(f"DISABLE {target_type} {target_id}: absent from TOML; history preserved")
+        else:
+            click.echo(
+                f"{operation} {target_type} {target_id}: {json.dumps(details, sort_keys=True)}"
+            )
 
 
 def _table(headers: tuple[str, ...], rows: list[tuple[object, ...]]) -> str:
