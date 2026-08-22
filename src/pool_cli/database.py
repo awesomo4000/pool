@@ -21,7 +21,8 @@ CREATE TABLE IF NOT EXISTS classes (
     name TEXT PRIMARY KEY,
     default_ttl_seconds INTEGER NOT NULL CHECK (default_ttl_seconds > 0),
     stale_policy TEXT NOT NULL CHECK (stale_policy IN ('dirty')),
-    direct_ready_on_clean_release INTEGER NOT NULL CHECK (direct_ready_on_clean_release IN (0, 1))
+    direct_ready_on_clean_release INTEGER NOT NULL CHECK (direct_ready_on_clean_release IN (0, 1)),
+    hook_timeout INTEGER NOT NULL DEFAULT 120 CHECK (hook_timeout > 0)
 );
 CREATE TABLE IF NOT EXISTS class_hooks (
     class_name TEXT NOT NULL REFERENCES classes(name) ON DELETE CASCADE,
@@ -136,14 +137,15 @@ class Database:
                     """
                     INSERT INTO classes (
                         name, default_ttl_seconds, stale_policy,
-                        direct_ready_on_clean_release
-                    ) VALUES (?, ?, ?, ?)
+                        direct_ready_on_clean_release, hook_timeout
+                    ) VALUES (?, ?, ?, ?, ?)
                     """,
                     (
                         class_config.name,
                         class_config.default_ttl_seconds,
                         class_config.stale_policy,
                         int(class_config.direct_ready_on_clean_release),
+                        class_config.hook_timeout,
                     ),
                 )
                 connection.executemany(
@@ -262,7 +264,7 @@ class Database:
         row = connection.execute(
             """
             SELECT name, default_ttl_seconds, stale_policy,
-                   direct_ready_on_clean_release
+                   direct_ready_on_clean_release, hook_timeout
             FROM classes WHERE name = ?
             """,
             (class_name,),
@@ -278,6 +280,7 @@ class Database:
             "default_ttl_seconds": row["default_ttl_seconds"],
             "stale_policy": row["stale_policy"],
             "direct_ready_on_clean_release": bool(row["direct_ready_on_clean_release"]),
+            "hook_timeout": row["hook_timeout"],
             "hooks": {item["phase"]: item["executable"] for item in hooks},
         }
 

@@ -303,6 +303,7 @@ class PoolService:
         resource_id: str | None = None,
         class_name: str | None = None,
         all_resources: bool = False,
+        on_progress: Callable[[str, int, int], None] | None = None,
     ) -> list[dict[str, Any]]:
         resources = self._select_resources(
             resource_id=resource_id,
@@ -314,6 +315,7 @@ class PoolService:
             resources,
             lambda resource: self._check_one(resource, allowed_states={resource["state"]}),
             "check",
+            on_progress=on_progress,
         )
 
     def recycle(
@@ -322,6 +324,7 @@ class PoolService:
         resource_id: str | None = None,
         class_name: str | None = None,
         dirty: bool = False,
+        on_progress: Callable[[str, int, int], None] | None = None,
     ) -> list[dict[str, Any]]:
         if (resource_id is None) == (class_name is None):
             raise ConfigurationError("select one resource or one class")
@@ -337,17 +340,24 @@ class PoolService:
                 raise NotFound(f"resource not found: {resource_id}")
             if resources[0]["state"] != "dirty":
                 raise StateConflict(f"resource must be dirty to recycle: {resource_id}")
-        return self._run_hook_batch(resources, self._recycle_one, "recycle")
+        return self._run_hook_batch(
+            resources, self._recycle_one, "recycle", on_progress=on_progress,
+        )
 
     @staticmethod
     def _run_hook_batch(
         resources: list[dict[str, Any]],
         operation: Callable[[dict[str, Any]], dict[str, Any]],
         phase: str,
+        *,
+        on_progress: Callable[[str, int, int], None] | None = None,
     ) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
         failures: list[str] = []
-        for resource in resources:
+        total = len(resources)
+        for index, resource in enumerate(resources, 1):
+            if on_progress is not None:
+                on_progress(resource["id"], index, total)
             try:
                 results.append(operation(resource))
             except HookFailed as exc:
@@ -412,7 +422,8 @@ class PoolService:
                 event_id=event_id,
             )
         environment = build_hook_environment(self.database, event_id, resource)
-        result = run_hook(executable, "check", environment)
+        hook_timeout = resource["class"]["hook_timeout"]
+        result = run_hook(executable, "check", environment, timeout=hook_timeout)
         final_state, health = self._check_result_state(result.exit_code)
         finished_at = self._timestamp()
         with self.database.write() as connection:
@@ -477,7 +488,8 @@ class PoolService:
                 event_id=event_id,
             )
         environment = build_hook_environment(self.database, event_id, resource)
-        result = run_hook(executable, "recycle", environment)
+        hook_timeout = resource["class"]["hook_timeout"]
+        result = run_hook(executable, "recycle", environment, timeout=hook_timeout)
         final_state = self._recycle_result_state(result.exit_code)
         finished_at = self._timestamp()
         with self.database.write() as connection:

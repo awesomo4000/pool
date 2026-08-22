@@ -43,7 +43,9 @@ _STARTER_CONFIG = """# pool resource inventory
 _DURATION = re.compile(r"^([1-9][0-9]*)([smhd])$")
 _DURATION_MULTIPLIER = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 _TOP_LEVEL_KEYS = frozenset({"classes", "resources"})
-_CLASS_KEYS = frozenset({"default_ttl", "stale_policy", "direct_ready_on_clean_release", "hooks"})
+_CLASS_KEYS = frozenset(
+    {"default_ttl", "stale_policy", "direct_ready_on_clean_release", "hook_timeout", "hooks"}
+)
 _RESOURCE_KEYS = frozenset({"id", "class", "metadata"})
 _HOOK_PHASES = frozenset(
     {"check", "recycle", "pre_lease", "post_release", "on_expire", "on_dead_holder"}
@@ -133,12 +135,22 @@ def load_config(path: Path) -> PoolConfig:
             raise ConfigurationError(
                 f"class {name!r} direct_ready_on_clean_release must be a boolean"
             )
+        hook_timeout_raw = options.get("hook_timeout", "2m")
+        if not isinstance(hook_timeout_raw, (str, int)):
+            raise ConfigurationError(f"class {name!r} hook_timeout must be a duration or integer")
+        hook_timeout = (
+            int(hook_timeout_raw) if isinstance(hook_timeout_raw, int)
+            else parse_duration(hook_timeout_raw)
+        )
+        if hook_timeout <= 0:
+            raise ConfigurationError(f"class {name!r} hook_timeout must be positive")
         hooks = _parse_hooks(options.get("hooks", {}), source.parent, name)
         classes[name] = ClassConfig(
             name=name,
             default_ttl_seconds=parse_duration(options.get("default_ttl", "10m")),
             stale_policy=stale_policy,
             direct_ready_on_clean_release=direct_ready,
+            hook_timeout=hook_timeout,
             hooks=hooks,
         )
 

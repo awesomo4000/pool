@@ -2,6 +2,7 @@
 
 import sqlite3
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, ParamSpec, TypeVar
 
@@ -15,7 +16,7 @@ from pool_cli.config import (
 )
 from pool_cli.database import Database
 from pool_cli.errors import ConfigurationError, PoolError
-from pool_cli.output import render_json, render_lease_shell
+from pool_cli.output import enrich_purpose, render_json, render_lease_shell
 from pool_cli.service import PoolService
 
 P = ParamSpec("P")
@@ -117,11 +118,14 @@ def status_command(class_name: str | None, database_path: Path, json_output: boo
     """Show resources and active leases."""
     rows = Database(database_path).status(class_name)
     if json_output:
+        for row in rows:
+            if row["expires_at"] is not None:
+                row["ttl_remaining_seconds"] = _ttl_remaining_seconds(row["expires_at"])
         click.echo(render_json(rows), nl=False)
         return
     click.echo(
         _table(
-            ("RESOURCE", "CLASS", "STATE", "LEASE", "EXPIRES", "HEALTH"),
+            ("RESOURCE", "CLASS", "STATE", "LEASE", "EXPIRES", "TTL", "HEALTH"),
             [
                 (
                     row["resource_id"],
@@ -129,6 +133,7 @@ def status_command(class_name: str | None, database_path: Path, json_output: boo
                     row["state"],
                     row["lease_id"] or "-",
                     row["expires_at"] or "-",
+                    _format_ttl(row["expires_at"]) if row["expires_at"] else "-",
                     row["health"],
                 )
                 for row in rows
@@ -162,6 +167,8 @@ def lease_command(
         wait=wait,
         timeout_seconds=timeout,
     )
+    if json_output:
+        lease["purpose"] = enrich_purpose(lease.get("purpose"))
     click.echo(render_json(lease) if json_output else render_lease_shell(lease), nl=False)
 
 
@@ -244,10 +251,12 @@ def check_command(
     """Run configured resource health checks."""
     if sum((resource_id is not None, class_name is not None, all_resources)) != 1:
         raise click.UsageError("select one RESOURCE_ID, --class, or --all")
+    progress = None if json_output else _hook_progress
     results = PoolService(Database(database_path)).check(
         resource_id=resource_id,
         class_name=class_name,
         all_resources=all_resources,
+        on_progress=progress,
     )
     _emit(results, json_output, f"Checked {len(results)} resources")
 
@@ -270,8 +279,9 @@ def recycle_command(
         raise click.UsageError("select one RESOURCE_ID or --class")
     if class_name is not None and not dirty:
         raise click.UsageError("--class recycling requires --dirty")
+    progress = None if json_output else _hook_progress
     results = PoolService(Database(database_path)).recycle(
-        resource_id=resource_id, class_name=class_name, dirty=dirty
+        resource_id=resource_id, class_name=class_name, dirty=dirty, on_progress=progress,
     )
     _emit(results, json_output, f"Recycled {len(results)} resources")
 
@@ -298,20 +308,27 @@ def mark_command(
 
 @main.command("history")
 @click.argument("resource_id", required=False)
-@click.option("--lease", "lease_id", help="Limit output to one lease.")
+@click.option("--resource", "resource_opt", help="Filter by resource id.")
+@click.option("--lease", "lease_id", help="Filter by lease id.")
 @db_option
 @json_option
 def history_command(
     resource_id: str | None,
+    resource_opt: str | None,
     lease_id: str | None,
     database_path: Path,
     json_output: bool,
 ) -> None:
     """Show the append-only audit event history."""
-    if resource_id is not None and lease_id is not None:
-        raise click.UsageError("RESOURCE_ID and --lease are mutually exclusive")
-    rows = Database(database_path).history(resource_id=resource_id, lease_id=lease_id)
+    if resource_id is not None and resource_opt is not None:
+        raise click.UsageError("pass RESOURCE_ID as argument or --resource, not both")
+    effective_resource = resource_id or resource_opt
+    rows = Database(database_path).history(resource_id=effective_resource, lease_id=lease_id)
     if json_output:
+        for row in rows:
+            details = row.get("details", {})
+            if "purpose" in details:
+                details["purpose"] = enrich_purpose(details["purpose"])
         click.echo(render_json(rows), nl=False)
         return
     click.echo(
@@ -347,3 +364,32 @@ def _table(headers: tuple[str, ...], rows: list[tuple[object, ...]]) -> str:
         return "  ".join(value.ljust(widths[index]) for index, value in enumerate(row)).rstrip()
 
     return "\n".join([format_row(headers), *(format_row(row) for row in text_rows)])
+
+
+
+def _hook_progress(resource_id: str, index: int, total: int) -> None:
+    """Write per-resource progress to stderr so stdout stays machine-clean."""
+    click.echo(f"  [{index}/{total}] {resource_id}", err=True)
+
+def _ttl_remaining_seconds(expires_at: str) -> int:
+    """Return seconds until expiry, floored at zero."""
+    expires = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+    remaining = (expires - datetime.now(UTC)).total_seconds()
+    return max(0, int(remaining))
+
+
+def _format_ttl(expires_at: str) -> str:
+    """Human-readable TTL remaining such as '3m 20s' or 'expired'."""
+    seconds = _ttl_remaining_seconds(expires_at)
+    if seconds <= 0:
+        return "expired"
+    parts: list[str] = []
+    if seconds >= 3600:
+        parts.append(f"{seconds // 3600}h")
+        seconds %= 3600
+    if seconds >= 60:
+        parts.append(f"{seconds // 60}m")
+        seconds %= 60
+    if seconds > 0 or not parts:
+        parts.append(f"{seconds}s")
+    return " ".join(parts)

@@ -33,6 +33,7 @@ class ClassConfig:
     default_ttl_seconds: int
     stale_policy: str = "dirty"
     direct_ready_on_clean_release: bool = False
+    hook_timeout: int = 120
     hooks: dict[str, str] = field(default_factory=dict)
 
 

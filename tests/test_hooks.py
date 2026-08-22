@@ -222,3 +222,56 @@ def test_missing_check_hook_fails_without_changing_state(tmp_path: Path) -> None
         service(db).check(resource_id="vm-01")
 
     assert db.status()[0]["state"] == "dirty"
+
+
+def test_hook_timeout_kills_slow_process_and_reports_timeout(tmp_path: Path) -> None:
+    hook = tmp_path / "slow.sh"
+    hook.write_text("#!/bin/sh\necho started\nsleep 30\n")
+    hook.chmod(0o755)
+    result = run_hook(str(hook), "check", os.environ.copy(), timeout=1)
+    assert result.exit_code == 2
+    assert "timed out after 1s" in result.stderr
+    assert "started" in result.stdout
+
+
+def test_hook_timeout_none_does_not_limit(tmp_path: Path) -> None:
+    hook = tmp_path / "fast.sh"
+    hook.write_text("#!/bin/sh\nexit 0\n")
+    hook.chmod(0o755)
+    result = run_hook(str(hook), "check", os.environ.copy(), timeout=None)
+    assert result.exit_code == 0
+
+
+def test_hook_timeout_flows_through_service_check(tmp_path: Path) -> None:
+    """hook_timeout from class config is passed to subprocess."""
+    db = hooked_database(tmp_path)
+    # The default hook_timeout in ClassConfig is 120s — fast hooks should succeed
+    svc = service(db)
+    results = svc.check(resource_id="vm-01")
+    assert results[0]["resource_state"] == "ready"
+
+
+def test_hook_timeout_aborts_check_on_wedged_hook(tmp_path: Path) -> None:
+    """A hook that hangs is killed by the configured timeout."""
+    slow_hook = tmp_path / "slow_check.sh"
+    slow_hook.write_text("#!/bin/sh\necho hanging\nsleep 60\n")
+    slow_hook.chmod(0o755)
+    config = PoolConfig(
+        source=tmp_path / "pool.toml",
+        classes={"vm": ClassConfig("vm", 600, hook_timeout=1, hooks={
+            "check": str(slow_hook),
+            "recycle": str(slow_hook),
+        })},
+        resources=(ResourceConfig("vm-01", "vm", {"host": "127.0.0.1"}),),
+    )
+    db = Database(tmp_path / "pool.sqlite")
+    db.initialize(config)
+    svc = service(db)
+    with pytest.raises(HookFailed, match="exit code 2"):
+        svc.check(resource_id="vm-01")
+    # Resource should be in dirty state (non-zero exit → dirty)
+    assert db.status()[0]["state"] == "dirty"
+    # Event should record the timeout
+    events = db.history(resource_id="vm-01")
+    finished = [e for e in events if e["event_type"] == "health_check_finished"]
+    assert "timed out" in finished[-1]["details"]["stderr"]

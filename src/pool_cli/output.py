@@ -39,3 +39,20 @@ def _shell_value(value: object) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
     return str(value)
+
+
+def enrich_purpose(value: object) -> object:
+    """Parse a purpose string as JSON when it encodes an object or array.
+
+    Plain strings, numbers, booleans, and null are returned as-is so that
+    ``--purpose "just a note"`` is never accidentally coerced.
+    """
+    if not isinstance(value, str):
+        return value
+    try:
+        parsed = json.loads(value)
+    except (json.JSONDecodeError, ValueError):
+        return value
+    if isinstance(parsed, (dict, list)):
+        return parsed
+    return value

@@ -40,7 +40,13 @@ def build_hook_environment(
     return environment
 
 
-def run_hook(executable: str, phase: str, environment: dict[str, str]) -> HookResult:
+def run_hook(
+    executable: str,
+    phase: str,
+    environment: dict[str, str],
+    *,
+    timeout: int | None = None,
+) -> HookResult:
     try:
         completed = subprocess.run(
             [executable, "--phase", phase],
@@ -48,6 +54,17 @@ def run_hook(executable: str, phase: str, environment: dict[str, str]) -> HookRe
             capture_output=True,
             text=True,
             check=False,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raw = exc.stdout
+        captured = (
+            raw.decode(errors="replace") if isinstance(raw, bytes) else raw or ""
+        )
+        return HookResult(
+            exit_code=2,
+            stdout=captured,
+            stderr=f"hook timed out after {timeout}s",
         )
     except OSError as exc:
         return HookResult(exit_code=2, stdout="", stderr=str(exc))

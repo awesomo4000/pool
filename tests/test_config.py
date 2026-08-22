@@ -259,3 +259,70 @@ def test_write_starter_config_leaves_no_destination_after_write_error(
 
     assert not path.exists()
     assert list(tmp_path.iterdir()) == []
+
+
+def test_hook_timeout_defaults_to_two_minutes(tmp_path: Path) -> None:
+    config = tmp_path / "pool.toml"
+    config.write_text(
+        """
+[classes.vm]
+default_ttl = "10m"
+
+[[resources]]
+id = "vm-01"
+class = "vm"
+"""
+    )
+    loaded = load_config(config)
+    assert loaded.classes["vm"].hook_timeout == 120
+
+
+def test_hook_timeout_accepts_duration_string(tmp_path: Path) -> None:
+    config = tmp_path / "pool.toml"
+    config.write_text(
+        """
+[classes.vm]
+default_ttl = "10m"
+hook_timeout = "30s"
+
+[[resources]]
+id = "vm-01"
+class = "vm"
+"""
+    )
+    loaded = load_config(config)
+    assert loaded.classes["vm"].hook_timeout == 30
+
+
+def test_hook_timeout_accepts_integer_seconds(tmp_path: Path) -> None:
+    config = tmp_path / "pool.toml"
+    config.write_text(
+        """
+[classes.vm]
+default_ttl = "10m"
+hook_timeout = 45
+
+[[resources]]
+id = "vm-01"
+class = "vm"
+"""
+    )
+    loaded = load_config(config)
+    assert loaded.classes["vm"].hook_timeout == 45
+
+
+def test_hook_timeout_rejects_invalid_value(tmp_path: Path) -> None:
+    config = tmp_path / "pool.toml"
+    config.write_text(
+        """
+[classes.vm]
+default_ttl = "10m"
+hook_timeout = "bad"
+
+[[resources]]
+id = "vm-01"
+class = "vm"
+"""
+    )
+    with pytest.raises(ConfigurationError):
+        load_config(config)

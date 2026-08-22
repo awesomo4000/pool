@@ -395,7 +395,6 @@ def test_hook_failure_uses_exit_code_six(runner: CliRunner, tmp_path: Path) -> N
         ["lease", "vm", "--ttl", "bad"],
         ["check", "vm-01", "--all"],
         ["recycle", "vm-01", "--class", "vm"],
-        ["history", "vm-01", "--lease", "lease-1"],
     ],
 )
 def test_invalid_arguments_use_exit_code_two(
@@ -404,3 +403,112 @@ def test_invalid_arguments_use_exit_code_two(
     _, database = initialize(runner, tmp_path)
     result = runner.invoke(main, [*arguments, "--db", str(database)])
     assert result.exit_code == 2
+
+
+def test_status_human_shows_ttl_column(runner: CliRunner, tmp_path: Path) -> None:
+    _, database = initialize(runner, tmp_path)
+    runner.invoke(main, ["lease", "vm", "--ttl", "5m", "--db", str(database)])
+    result = runner.invoke(main, ["status", "--db", str(database)])
+    assert result.exit_code == 0
+    assert "TTL" in result.output
+    # Should contain a duration like "4m" (not just the raw timestamp)
+    lines = result.output.splitlines()
+    leased_line = next(line for line in lines if "leased" in line)
+    assert "m" in leased_line  # e.g. "4m 59s"
+
+
+def test_status_json_includes_ttl_remaining_seconds(runner: CliRunner, tmp_path: Path) -> None:
+    _, database = initialize(runner, tmp_path)
+    runner.invoke(main, ["lease", "vm", "--ttl", "5m", "--db", str(database)])
+    result = runner.invoke(main, ["status", "--db", str(database), "--json"])
+    rows = json.loads(result.output)
+    leased = next(row for row in rows if row["state"] == "leased")
+    assert "ttl_remaining_seconds" in leased
+    assert 0 < leased["ttl_remaining_seconds"] <= 300
+
+
+def test_lease_json_purpose_parsed_as_object(runner: CliRunner, tmp_path: Path) -> None:
+    _, database = initialize(runner, tmp_path)
+    result = runner.invoke(
+        main,
+        [
+            "lease",
+            "vm",
+            "--ttl",
+            "5m",
+            "--purpose",
+            '{"job_id": "job-123", "client": "worker"}',
+            "--db",
+            str(database),
+            "--json",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    lease = json.loads(result.output)
+    assert lease["purpose"] == {"job_id": "job-123", "client": "worker"}
+
+
+def test_lease_plain_purpose_stays_string(runner: CliRunner, tmp_path: Path) -> None:
+    _, database = initialize(runner, tmp_path)
+    result = runner.invoke(
+        main,
+        [
+            "lease",
+            "vm",
+            "--ttl",
+            "5m",
+            "--purpose",
+            "routine maintenance",
+            "--db",
+            str(database),
+            "--json",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    lease = json.loads(result.output)
+    assert lease["purpose"] == "routine maintenance"
+
+
+def test_history_resource_option_filters(runner: CliRunner, tmp_path: Path) -> None:
+    _, database = initialize(runner, tmp_path)
+    result = runner.invoke(
+        main, ["history", "--resource", "vm-01", "--db", str(database), "--json"]
+    )
+    assert result.exit_code == 0
+    events = json.loads(result.output)
+    assert all(e["resource_id"] == "vm-01" for e in events)
+
+
+def test_history_combined_resource_and_lease_filters(runner: CliRunner, tmp_path: Path) -> None:
+    _, database = initialize(runner, tmp_path)
+    leased = runner.invoke(main, ["lease", "vm", "--ttl", "5m", "--db", str(database), "--json"])
+    lease_id = json.loads(leased.output)["lease_id"]
+    result = runner.invoke(
+        main,
+        ["history", "--resource", "vm-01", "--lease", lease_id, "--db", str(database), "--json"],
+    )
+    assert result.exit_code == 0
+    events = json.loads(result.output)
+    assert len(events) >= 1
+    assert all(e["resource_id"] == "vm-01" for e in events)
+    assert all(e["lease_id"] == lease_id for e in events)
+
+
+def test_history_positional_arg_backward_compatible(runner: CliRunner, tmp_path: Path) -> None:
+    _, database = initialize(runner, tmp_path)
+    result = runner.invoke(main, ["history", "vm-01", "--db", str(database), "--json"])
+    assert result.exit_code == 0
+    events = json.loads(result.output)
+    assert all(e["resource_id"] == "vm-01" for e in events)
+
+
+def test_recycle_progress_reports_resources_on_stderr(runner: CliRunner, tmp_path: Path) -> None:
+    _, database = initialize(runner, tmp_path)
+    # Mark dirty so recycle has work to do
+    runner.invoke(main, ["mark", "vm-01", "dirty", "--force", "--db", str(database)])
+    result = runner.invoke(
+        main, ["recycle", "--class", "vm", "--dirty", "--db", str(database)], catch_exceptions=False
+    )
+    assert result.exit_code == 0, result.output
+    # Progress goes to stderr; CliRunner mixes output but the format should be present
+    assert "[1/1] vm-01" in result.output
